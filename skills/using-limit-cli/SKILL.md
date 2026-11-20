@@ -4,17 +4,18 @@ description: >-
   Run a command inside a resource container with hard caps on
   CPU, memory (commit), disk IO (bandwidth, plus device-level transfers/sec as
   a seek-rate cap for HDDs), process count, CPU affinity, priority class, and
-  wall-clock timeout, applied to the entire process tree. Backend is
-  Windows Job Object (linux/macOS builds report unsupported). Use when an
+  wall-clock timeout, applied to the entire process tree. Backends: Windows Job
+  Object, Linux cgroup v2 (both fully measured), macOS rlimit + duty-cycle
+  (partial, unmeasured). Use when an
   agent needs to launch a heavy or rowdy command (archive extraction, bulk file
   copying, builds, checksums, runaway tools) without starving the rest of the
   machine — especially on HDDs, where many-small-file workloads collapse
   throughput and need a device-level transfers/sec cap instead of a bandwidth
   cap. Covers option
-  semantics, measured caveats (cached-write escape, job-wide aggregate IO,
-  metadata ops counted), recipes, and exit stats.
+  semantics, measured caveats (cached-write escape on Windows, job-wide
+  aggregate IO, metadata ops counted), recipes, and exit stats.
 user-invocable: true
-metadata: {"openclaw":{"emoji":"🛡️","os":["win32"]}}
+metadata: {"openclaw":{"emoji":"🛡️","os":["win32","linux","darwin"]}}
 ---
 
 # using-limit-cli — limit 使用技能
@@ -23,9 +24,17 @@ metadata: {"openclaw":{"emoji":"🛡️","os":["win32"]}}
 硬限制 CPU / 内存 / 磁盘 IO / 进程数。零依赖单文件二进制。
 agent 要跑重活(解压、批量拷贝、构建、校验)又不想拖垮整机时,一律套 limit。
 
-**平台**:发布件覆盖 Windows / Linux / macOS,但限制后端目前只有 Windows
-(Job Object,免管理员,Win8+);非 Windows 平台执行到施加限制那一步会明确报错退出,
-不静默放行。以下选项语义按全平台一致描述,机制细节以 Windows 后端实测为准。
+**平台**:
+
+| 平台 | 后端 | 实测 |
+|---|---|---|
+| Windows | Job Object(免管理员,Win8+) | ✅ 全部选项 |
+| Linux | cgroup v2(`cpu.max`/`memory.max`/`io.max`/`pids.max`) | ✅ 全部选项(Ubuntu 24.04 / 内核 6.8) |
+| macOS | rlimit + nice + `taskpolicy` + 占空比 | ⚠️ 部分选项,**未实测** |
+
+Linux 需要 cgroup v2 且父 cgroup 可写(root 直连,或 systemd 委派的桌面会话);拿不到就
+明确报错,`--best-effort` 才降级。macOS 做不到 `--mem-total/--io/--iops/--procs/--affinity`。
+下面是按全平台一致描述语义;机制细节与「哪个平台真做得到」见 §4 的分平台标注。
 
 ## 0. 先确认可用
 
@@ -38,8 +47,10 @@ limit --help
 - 若报「IO 限速 API 不可用」→ 系统低于 Win8,`--io`/`--iops` 不可用,其余选项仍可用。
 - 若报「加入 Job 失败」→ 当前 shell 已在别的 Job/容器里(嵌套 Job 是 Windows 限制),
   换普通终端跑,不要静默放弃。
-- 若报「此平台不支持」→ 当前是 linux/macOS,cgroup 后端尚未移植;临时等价手段
-  `systemd-run --scope -p CPUQuota=25% -- <命令>`(linux),不要用 limit 假装限制。
+- 若报「无法建立 cgroup」(Linux)→ 没有 root 也没有 systemd 委派。别用 limit 假装限制:
+  要么 `sudo`,要么 `systemd-run --user --scope -p CPUQuota=25% -- <命令>`,
+  要么 `--best-effort`(会逐条警告哪些限制没生效)。
+- 若报「macOS 上这些选项没有对等机制」→ 去掉那些选项,或 `--best-effort`。
 
 ## 1. 基本用法
 
@@ -101,6 +112,31 @@ limit --cpu 5% -- 7z x big.7z -oHDD:\out
 limit --mem 1G --mem-total 4G -- some_tool.exe
 ```
 
+### Linux / macOS 配方(设备名换成块设备名)
+
+```bash
+# 限带宽:Linux 上缓冲写回也限得住(与 Windows 相反),不需要程序走无缓冲
+limit --io 20 -- dd if=/dev/zero of=/data/f bs=1M count=300 oflag=direct
+limit --io 20 nvme0n1 sda -- rsync -a /srv/src/ /mnt/backup/   # 只限这两块盘
+
+# 保护机械盘:内核级 riops/wiops 节流,不挂起进程(没有 Windows 那套卡死风险)
+limit --iops 100 sda -- rsync -a /srv/src/ /mnt/backup/
+# 设备名必须是 /sys/block 里真实存在的(sda / nvme0n1 / sda1 归到整盘),否则那串不当设备,给错会报「不是块设备」
+
+# 后台转码让路(负 nice 需 root/CAP_SYS_NICE,普通用户去正数侧)
+limit --cpu 10% --prio below -- ffmpeg -i in.mp4 out.mkv
+
+# 超时收工 + 对付装了 TERM handler 的顽固进程(SIGKILL 整棵树)
+limit --timeout 2h -- tar xf huge.tar -C /data
+
+# 没有 cgroup 权限:只跑能生效的部分(逐条警告),或干脆走 systemd
+limit --best-effort --cpu 25% -- tar xf huge.tar
+systemd-run --user --scope -p CPUQuota=25% -- tar xf huge.tar
+```
+
+macOS 只有 `--cpu`(占空比,精度 ±1 采样周期)/`--mem`(rlimit 近似)/`--prio`/
+`--io-prio`(仅 verylow/low)/`--timeout` 可用,其它选项直接拒。
+
 ## 4. 语义与坑(必读,全部实测结论)
 
 1. **缓冲写会穿透 `--io`/`--iops`(数据侧)**:它们只对无缓冲/直写/写穿透 IO 精确生效。
@@ -138,6 +174,19 @@ limit --mem 1G --mem-total 4G -- some_tool.exe
    前提是负载真的吃 CPU(压缩/解压/转码);纯拷贝是 IO 型负载,CPU 顶管不住。
 8. **限速生效的判断**:撞顶时任务变慢是预期行为;若完全没慢,先确认负载是直写 IO
    (坑 #1),再看摘要行是否带上了对应限制。
+9. **分平台差异(别把 Windows 的坑照搬到 Linux)**:
+   - `--io`:**Linux 上缓冲写回也限得住**(实测 `dd conv=fsync` 从 2.3GB/s 压到 21MB/s,
+     `io.max` 21MB/s 目标 20)。坑 #1/#7 那套「缓冲写穿透 / 用 CPU 当节流阀」是 Windows 特有。
+   - `--iops`:Linux 是 `io.max riops/wiops`,内核节流,不挂起进程;Windows 才是占空比挂起。
+     设备名用 `sda`/`nvme0n1`/`all`,不给 = 所有物理盘。
+   - `--mem-total`:Linux 是 `memory.max`,撞顶是**内核 OOM 杀整棵树**(退出 137 + 日志
+     「OOM kill N 次」),不是 Windows 那种「分配失败」。
+   - `--mem`:Linux 是 `RLIMIT_DATA`(私有匿名内存),撞顶 `MemoryError`/分配失败。
+   - `--procs`:Linux 的 `pids.max` **按任务计,线程也算** —— `--procs 1` 会让 Go/Java 直接崩,
+     防 fork 炸弹给 8/16 这种量级。
+   - `--io-prio`:Linux 走 `io.weight`,需要 BFQ/iocost,否则程序会提示「实际不限速」;
+     要限速请用 `--io`/`--iops`。
+   - 没有权限时要显式降级(`--best-effort` 或 `systemd-run`),不要以为限制生效了。
 
 ## 5. 退出统计怎么用
 

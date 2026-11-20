@@ -429,3 +429,86 @@ robocopy(`Wait / WaitReason=WrResource`、CPU 0、IO 0,永久 0 写入),并长�
 
 `StartTrace` 实测需管理员(ERROR_ACCESS_DENIED),与「工具尽量只需管理员身份运行、不要杂七杂八
 系统依赖」的项目取向冲突,故用设备层事务率作为等价目标,不做逐 IO 判定。
+
+---
+
+# Linux 后端实测(cgroup v2,2026-11-20)
+
+环境:Ubuntu 24.04.4 / 内核 6.8.0-147 / systemd 255 / 16 核 / `nvme0n1`(系统盘)+ `sda`/`sdb`(SATA SSD);
+`/sys/fs/cgroup` 为 cgroup v2 unified,根 cgroup 的 `subtree_control` 已含 `cpuset cpu io memory pids`。
+测试机:`<测试机>`,全程 root。
+
+## 汇总
+
+| 限制 | 负载 | 结果 |
+|---|---|---|
+| `--cpu 25%` | 8 线程死循环 × 4s(目标 4/16 核) | 整棵树 CPU **16.35s / 4.04s = 4.09 核**;`cpu.stat` 100% 周期限流 |
+| `--cpu 10%` | 同上(目标 1.6 核) | 6.56s / 4.10s = **1.60 核** |
+| `--mem 256M` | python 分配 1GB | `MemoryError`(RLIMIT_DATA 生效) |
+| `--mem-total 512M` | python 分配 2GB | 峰值 537MB 撞顶,**OOM kill 整棵树**,退出 137 |
+| `--io 20`(全盘) | 300MB `dd oflag=direct` | 基线 0.12s → **14.96s**;`io.stat` 实测 **21.0MB/s** |
+| `--io 20 nvme0n1` | 300MB `dd conv=fsync`(缓冲写) | 基线 0.13s(2.3GB/s)→ **21.0MB/s** |
+| `--iops 100` | 2000 次 4KB `oflag=direct,dsync` | 基线 1.35s → **19.9s**;`io.stat` 实测 **100 事务/s** |
+| `--procs 8` | shell 连续 fork | 第 9 个 `Cannot fork` |
+| `--affinity 0x3` | `/proc/self/status` | `Cpus_allowed_list: 0-1` |
+| `--prio idle` | `nice` | 19 |
+| `--timeout 2s` | `trap "" TERM` + `sleep 30` | 2s 后整棵树被杀,退出 124,无残留 |
+| SIGINT | `kill -INT limit` | 整棵树被带走,退出 130,无残留 |
+| `--no-kill-on-close` + SIGINT | 同上 | 目标存活 |
+| 非 root 无委派 | `setpriv --reuid=65534` | 明确报错 + 三种解法;`--best-effort` 降级警告后照跑 |
+
+## 关键差异:Linux 上 `--io` 限得住**缓冲写**(Windows 限不住)
+
+`io.max` 在 blk-throttle 层限的是 bio,而缓冲写的回写 bio 仍带着写入进程的 blkcg 关联,
+所以 `dd conv=fsync` 这种默认缓存路径也被压在 21MB/s。Windows 那边
+(`--io 20` 下 robocopy 仍 814MB/s)是 Job 的 IO 速率控制只在 `WriteFile` 返回时结算,回写由内核在 Job 外发出。
+**结论:Linux 上要限带宽直接用 `--io`,不需要 Windows 那套「让程序走无缓冲」的技巧。**
+
+## 三个踩过的坑(都写进代码注释了)
+
+### 1) 给「有进程的 cgroup」开控制器 → domain invalid,连会话 IO 都会被写坏
+
+最初按「本进程所在 cgroup 优先」的候选顺序建子 cgroup,像这样:
+
+```
+echo '+cpu +memory +io +pids' > <session.scope>/cgroup.subtree_control   # 返回成功!
+mkdir <session.scope>/limit.X && echo <pid> > .../limit.X/cgroup.procs   # EOPNOTSUPP
+```
+
+写 `subtree_control` 明明成功,但那个 session scope 随即进入 domain invalid 状态:
+它的子 cgroup 再也放不进进程,当前 shell 甚至出现 `echo: 写入错误:不支持的操作`。
+`clone3(CLONE_INTO_CGROUP)` 同样返回 EOPNOTSUPP,和「老内核不支持 clone3」表现一样,极易误判。
+
+现在的做法:开控制器前先看父级 `cgroup.procs` 是否为空(非 root cgroup 才检查),空了才写;
+建完目录再拿自己当小白鼠(`procs` 移进去、再移回原 cgroup)验证这个子 cgroup 真能接收进程,
+失败就删掉换下一个候选。候选顺序:本进程所在 cgroup → `/sys/fs/cgroup`(root 场景下总能用)。
+
+### 2) Go 一次写多行 `io.max` → EINVAL(bash 同样的内容反而成功)
+
+```
+bash: printf "8:0 rbps=1M\n8:16 rbps=1M" > io.max      # OK
+Go:   os.WriteFile("io.max", "8:0 ...\n8:16 ...")       # write: invalid argument
+```
+
+单设备一次 write 稳定生效,且后续写入不会冲掉已设置的设备(回读可见多台设备都在)。
+现在逐台设备写;用户点名的设备写失败 → 硬报错,自动枚举出来的设备写失败 → 提示后跳过。
+
+### 3) `pids.max` 按任务计,线程也算
+
+`--procs 1 -- sh -c 'sh -c true'` 时 Go 写的 shim 直接崩:`runtime: failed to create new OS thread`。
+Windows 的 `ActiveProcessLimit` 数的是进程,Linux 的 pids 控制器数的是 task。
+所以 Linux 上 `--procs` 只适合「防 fork 炸弹」,给 8/16 这种量级,别给 1。
+
+## 退出统计口径
+
+- CPU:`cpu.stat` 的 `usage_usec`(整棵树),另报「多少比例的周期被限流」(`nr_throttled/nr_periods`);
+  没建 cgroup 时退回 `rusage`(只有直接子进程)。
+- 内存:`memory.peak`(内核 5.19+),撞顶次数取 `memory.events` 的 `oom_kill`。
+- IO:`io.stat` 的 `rbytes/wbytes/rios/wios` ÷ 运行时长 —— 这是**限速是否生效的唯一硬证据**,
+  和 Windows 侧用 `GetProcessIoCounters` 量速率是同一个思路。
+
+## macOS 后端
+
+没有真机,未实测。已通过 `GOOS=darwin`(amd64/arm64)编译与 vet;实现见 `run_darwin.go`:
+`RLIMIT_DATA` + `nice` + `taskpolicy -b` + `ps` 采样的占空比 CPU 限速。
+`--mem-total/--io/--iops/--procs/--affinity` 在没有 cgroup 的 macOS 上明确拒绝(可 `--best-effort` 跳过)。

@@ -14,11 +14,27 @@
 | 平台 | 状态 | 后端 |
 |---|---|---|
 | Windows | ✅ 全部选项可用,全部实测 | Job Object(Windows 原生进程组容器,Windows 容器本身就用它实现) |
-| Linux / macOS | ⚠️ 规划中 | cgroup v2 / rlimit(尚未移植) |
+| Linux | ✅ 全部选项可用,全部实测(Ubuntu 24.04 / 内核 6.8 / cgroup v2) | cgroup v2:`cpu.max` `memory.max` `io.max` `pids.max` |
+| macOS | ⚠️ 部分选项(见下),**未在真机上实测** | rlimit + nice + 占空比挂起(系统没有 cgroup) |
 
-非 Windows 平台的二进制可以正常解析选项、看 `--help`;真正执行到「施加限制」时
-**明确报错退出,不会静默放行**——不会让你误以为限制生效了。移植前,
-linux 下临时等价手段是 `systemd-run --scope -p CPUQuota=25% -- <命令>`。
+Linux 需要 cgroup v2 且「本进程所在 cgroup 可写」或 `/sys/fs/cgroup` 可写:root 直连可以,
+systemd 委派的用户会话也可以(桌面登录)。都拿不到时程序**明确报错退出,不会静默放行**,
+可以用 `systemd-run --user --scope -p CPUQuota=25% -- <命令>` 或加 `--best-effort`
+只跑当前权限下能生效的那部分。
+
+### 各平台的实际语义差异(重要)
+
+| 选项 | Windows | Linux(cgroup v2) | macOS |
+|---|---|---|---|
+| `--cpu` | Job CPU rate,相对整机 | `cpu.max`,同样相对整机 | 占空比 SIGSTOP/SIGCONT,精度 ±1 个采样周期 |
+| `--mem` | commit 口径硬顶,撞顶分配失败 | 子进程 `RLIMIT_DATA`(私有匿名内存,近似 commit) | `RLIMIT_DATA`,只是近似,不保证 |
+| `--mem-total` | 整棵树 commit 硬顶 | `memory.max`,撞顶由内核 **OOM 杀**(不是分配失败) | ❌ 无对等机制 |
+| `--io` | 只对无缓冲 IO 精确;**缓冲写会穿透** | `io.max`,**缓冲写回也限得住**(实测见下) | ❌ 无对等机制 |
+| `--iops` | 整盘计数器 + 占空比挂起(有卡死风险) | `io.max riops/wiops`,内核节流,**不挂起进程** | ❌ 无对等机制 |
+| `--procs` | 进程数 | `pids.max` —— **按任务计,线程也算** | ❌ 无对等机制 |
+| `--affinity` | Job 亲和性掩码 | `sched_setaffinity`,子孙全继承 | ❌ macOS 不支持绑核 |
+| `--prio` | 优先级类 | `nice`(负值需 root/CAP_SYS_NICE) | `nice` |
+| `--io-prio` | Job IO 优先级 | `io.weight`(需 BFQ/iocost,否则提示无效) | `taskpolicy -b`(仅 verylow/low) |
 
 ## 快速上手
 
@@ -43,29 +59,59 @@ limit --prio idle --cpu 10% -- ffmpeg -i in.mp4 out.mkv
 limit --mem 1G --mem-total 4G -- some_tool
 ```
 
+Linux / macOS 上是同一套命令行(设备名换成块设备名,不支持的地方会直接报错):
+
+```console
+# 限带宽:Linux 上缓冲写回也限得住(Windows 需要程序自己走无缓冲)
+limit --io 20 -- dd if=/dev/zero of=/data/f bs=1M count=300 oflag=direct
+
+# 保护机械盘:内核级 riops 节流,不挂起进程
+limit --iops 100 sda -- rsync -a /srv/src/ /mnt/backup/
+
+# 后台转码让路
+limit --cpu 10% --prio below -- ffmpeg -i in.mp4 out.mkv
+
+# 超时收工
+limit --timeout 2h -- tar xf huge.tar -C /data
+
+# 没有 cgroup 权限时的降级(会逐条警告哪些限制没生效)
+limit --best-effort --cpu 25% -- tar xf huge.tar
+```
+
 ## 选项
 
-| 选项 | 说明 |
-|---|---|
-| `--cpu <百分比>` | CPU 硬顶(调度器级强制执行) |
-| `--mem <大小>` | 单进程 commit 内存硬顶(`512M`/`4G`) |
-| `--mem-total <大小>` | 整棵树 commit 内存硬顶 |
-| `--io <MB/s>` | 磁盘 IO 速率上限(整 Job 聚合,读写合计)。实测有效(`--io 20` → 16.9MB/s);是天花板,负载自然速度低于它时不生效 |
-| `--iops <次数/s> [盘...]` | **限寻道频率**=物理盘设备层事务数/秒(免管理员)。不给盘符=所有固定卷,也可 `--iops 200 D: E:` 只盯这两盘,**任一盘超目标就压**(同一物理盘只算一次)。大文件几乎无感,大量小文件压得最狠——见要点 5 |
-| `--procs <个数>` | 进程数上限(含子进程树) |
-| `--affinity <掩码>` | CPU 亲和性(`0x0F` 或 `0,2-5`) |
-| `--prio <级别>` | `idle\|below\|normal\|above\|high` |
-| `--io-prio <级别>` | `verylow\|low\|normal\|high` —— IO 优先级,让路给其他程序。**不挂起进程,零卡死风险**,是"别拖卡机器"的首选 |
-| `--timeout <时长>` | 墙钟超时,到期 `TerminateJobObject` 整棵树并返回 **124**(`90s`/`10m`/`1h`,纯数字=秒) |
-| `--no-kill-on-close` | limit 被杀时不拉子进程陪葬(默认陪葬) |
+| 选项 | 说明 | Win | Linux | macOS |
+|---|---|---|---|---|
+| `--cpu <百分比>` | CPU 硬顶(调度器级强制执行) | ✅ | ✅ | ⚠ 占空比 |
+| `--mem <大小>` | 单进程内存硬顶(`512M`/`4G`) | ✅ commit | ✅ rlimit | ⚠ 近似 |
+| `--mem-total <大小>` | 整棵树内存硬顶 | ✅ | ✅ | ❌ |
+| `--io <MB/s> [盘...]` | 磁盘 IO 速率上限(整 Job 聚合,读写合计)。Windows 实测 `--io 20` → 16.9MB/s;Linux 实测 → 21.0MB/s。是天花板,负载自然速度低于它时不生效 | ✅ 直写 | ✅ 含缓冲写 | ❌ |
+| `--iops <次数/s> [盘...]` | **限寻道频率**=设备层事务数/秒。不给盘符=所有盘,也可 `--iops 200 D: E:` / `--iops 100 sda sdb` 只盯这几台。大文件几乎无感,大量小文件压得最狠——见要点 5 | ✅ | ✅ | ❌ |
+| `--procs <个数>` | 进程数上限(含子进程树) | ✅ | ⚠ 按任务计 | ❌ |
+| `--affinity <掩码>` | CPU 亲和性(`0x0F` 或 `0,2-5`) | ✅ | ✅ | ❌ |
+| `--prio <级别>` | `idle\|below\|normal\|above\|high` | ✅ | ✅ | ✅ |
+| `--io-prio <级别>` | `verylow\|low\|normal\|high` —— IO 优先级,让路给其他程序。**不挂起进程,零卡死风险**,是"别拖卡机器"的首选 | ✅ | ⚠ 需 BFQ | ⚠ 仅低档 |
+| `--timeout <时长>` | 墙钟超时,到期终止整棵树并返回 **124**(`90s`/`10m`/`1h`,纯数字=秒) | ✅ | ✅ | ✅ |
+| `--no-kill-on-close` | limit 被杀时不拉子进程陪葬(默认陪葬) | ✅ | ✅ | ✅ |
+| `--best-effort` | 某项限制施加不上时只警告不退出(默认硬报错)。非 Windows 平台才需要 | — | ✅ | ✅ |
 
-退出时打印:退出码、CPU 时间(user+kernel)、峰值 commit(单进程/整棵树)。
+退出时打印:退出码、CPU 时间(Windows/Linux 是整棵树口径,macOS 只采样到进程组)、峰值内存、以及
+`--io`/`--iops` 的实测速率(由 cgroup `io.stat` 反算,可以直接核对限速有没有生效)。
 
 ## 安装
 
 ```console
 go install github.com/Weidows/limit@latest
 go build -o limit .
+```
+
+交叉编译(纯标准库, `CGO_ENABLED=0`, 单文件二进制):
+
+```console
+GOOS=linux   GOARCH=amd64 go build -trimpath -ldflags "-s -w" -o limit-linux-amd64 .
+GOOS=linux   GOARCH=arm64 go build -trimpath -ldflags "-s -w" -o limit-linux-arm64 .
+GOOS=darwin  GOARCH=arm64 go build -trimpath -ldflags "-s -w" -o limit-darwin-arm64 .
+GOOS=darwin  GOARCH=amd64 go build -trimpath -ldflags "-s -w" -o limit-darwin-amd64 .
 ```
 
 ## 实测验证(Windows 后端)
@@ -93,10 +139,37 @@ go build -o limit .
 按程序归档的完整数据(负载、档位、耗时、曲线结论)在
 [docs/MEASURED.md](docs/MEASURED.md);每实测一个新程序就往那里追加一节。
 
+## 实测验证(Linux 后端)
+
+环境: Ubuntu 24.04 / 内核 6.8 / cgroup v2 / 16 核 / NVMe(`nvme0n1`)+ 两块 SATA SSD。
+
+| 限制 | 测试 | 结果 |
+|---|---|---|
+| `--cpu 25%` | 8 线程死循环跑 4s(= 目标 4/16 核) | 整棵树 CPU 16.35s / 4.04s 墙钟 = **4.09 核**,`cpu.stat` 显示 100% 周期被限流 ✅ |
+| `--cpu 10%` | 同上(= 目标 1.6 核) | 6.56s / 4.10s = **1.60 核** ✅ |
+| `--mem 256M` | python 分配 1GB | `MemoryError`(RLIMIT_DATA 生效)✅ |
+| `--mem-total 512M` | python 分配 2GB | 峰值 537MB 撞顶, **OOM kill 整棵树**,退出 137 ✅ |
+| `--io 20`(全部物理盘) | 300MB `dd oflag=direct` | 基线 0.12s(2.5GB/s)→ **14.96s,`io.stat` 实测 21.0MB/s** ✅ |
+| `--io 20 nvme0n1` | 300MB `dd conv=fsync`(缓冲写) | 基线 2.3GB/s → **21.0MB/s** —— **缓冲写回也限得住**,Windows 上这一档会完全穿透 ✅ |
+| `--iops 100` | 2000 次 4KB `oflag=direct,dsync` | 基线 1.35s → 19.9s,`io.stat` 实测 **100 事务/s** ✅ |
+| `--procs 8` | shell 里连续 `fork` | 第 9 个进程 `Cannot fork` ✅ |
+| `--affinity 0x3` / `0,2-3` | 子进程 `/proc/self/status` | `Cpus_allowed_list: 0-1` / `0,2-3`,子孙继承 ✅ |
+| `--prio idle` | 子进程 `nice` | 19 ✅ |
+| `--timeout 2s` | 目标 `trap "" TERM` + `sleep 30` | 2s 后整棵树被杀(含进程组),退出 **124**,无残留 ✅ |
+| Ctrl+C 到 limit | `kill -INT`,目标在跑 | 整棵树被 `cgroup.kill` 带走,退出 **130**,无残留 ✅ |
+| `--no-kill-on-close` + Ctrl+C | 同上 | 目标继续跑,符合语义 ✅ |
+| 非 root 且无 cgroup 委派 | `setpriv --reuid=65534` | 明确报错并给出三种解法,不执行命令 ✅;加 `--best-effort` 则逐条警告后照跑 ✅ |
+| 只请求 rlimit 类限制(`--mem`) | 非 root | 不需要 cgroup,正常工作 ✅ |
+
+macOS 后端的代码(占空比 CPU 限速 + rlimit + taskpolicy)已通过 `GOOS=darwin` 编译与 vet,
+但**没有在真机上跑过**——手头没有 Mac。第一次在 Mac 上用请先 `limit --cpu 30% -- burn`
+看退出统计里的「冻结 %」是否落在目标附近。
+
 ## 语义要点(必读)
 
 1. **`--cpu` 相对整机算力**:100% = 全部逻辑 CPU(20 线程机上 5% = 1 核)。
-   上限高于线程需求时不触顶。
+   上限高于线程需求时不触顶。Linux 上换算成 `cpu.max` 的 quota(比例 × 核数 × period),
+   macOS 上换算成占空比目标。
 2. **`--mem` 是 commit 口径硬顶**:撞顶时分配直接失败(错误码 1455),类似 cgroup 的
    `memory.max`;RSS(工作集)只有软限,这是 Windows 语义。
 3. **`--io` 是整 Job 读写合计、聚合配额**(多盘并行共享一个额度,与微软文档「按盘独立」不符,以实测为准)。
@@ -122,8 +195,19 @@ go build -o limit .
    **大块顺序 IO 会自动停用**:每秒探测平均传输块,≥256KB(大文件)就判定"不需要限寻道"并关掉
    挂起限速(实测大文件负载仅慢 10%)——这是为了避免挂起撞上同步大块写把进程卡在内核等待
    (旧版实测卡死过)。要限带宽用 `--io`,要让路用 `--io-prio verylow`。
-6. **整棵进程树生效**:挂起创建 → 入 Job → 恢复,开头几毫秒也不漏。
-   limit 自身不能再进别的 Job/容器(嵌套限制),会明确报错。
+6. **整棵进程树生效**:
+   - Windows:挂起创建 → 入 Job → 恢复,开头几毫秒也不漏;limit 自身不能再进别的 Job/容器,会明确报错。
+   - Linux:`clone3(CLONE_INTO_CGROUP)` 让子进程落地第一刻就在 cgroup 里(老内核退回启动后写
+     `cgroup.procs`);超时/退出用 `cgroup.kill` 一次性带走整棵树,再补一刀进程组 `SIGKILL`。
+   - Linux 建 cgroup 的坑:给「自己还带着进程」的 cgroup 开控制器会让它变成 domain invalid,
+     之后它的子 cgroup 再也放不进进程(能复现,连会话 IO 都会写坏)。所以程序只在父级没有进程
+     时才开控制器,建完先把自己搬进去再搬回来验证一遍,不行就退到 `/sys/fs/cgroup`(需 root)。
+   - Linux 的 `--procs` 落到 `pids.max`,而 **pids 按任务计(线程也算)**:`--procs 1` 会让 Go/Java
+     这类多线程程序直接崩;要防 fork 炸弹给 8/16 这种值就够。
+7. **macOS 只有近似**:系统没有 cgroup,也没有 per-process 的 commit 限额。能做的是
+   `RLIMIT_DATA`(近似内存上限)、`nice`、`taskpolicy -b`(后台 IO)、墙钟超时,
+   以及用 `ps` 采样进程组 CPU 后 SIGSTOP/SIGCONT 的占空比限速(精度 ±1 个采样周期)。
+   `--mem-total` / `--io` / `--iops` / `--procs` / `--affinity` 一律明确拒绝,不假装支持。
 
 ---
 
