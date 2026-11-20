@@ -1,31 +1,30 @@
-// main.go — limit: 通用程序资源限制器 (Windows: Job Object 版 cgroup)
+// main.go — limit: 通用程序资源限制器
 //
 // 用法:
 //
-//	limit [--cpu 25%] [--mem 512M] [--io 50MB/s] [--iops 200 D: E:] [--timeout 2h]
-//	      [--procs 8]
-//	      [--affinity 0,2-5] [--prio below] [--no-kill-on-close] -- 7z x a.7z -oout\
+//	limit [--cpu 25%] [--mem 512M] [--io 50MB/s] [--iops 200 sda] [--timeout 2h]
+//	      [--procs 8] [--affinity 0,2-5] [--prio below] [--no-kill-on-close] -- 7z x a.7z -oout
 //
-// 平台: 限制机制是 Windows Job Object(整棵进程树生效)。本程序也提供
-// linux/macOS 二进制, 但执行到限制那一步会明确报错退出(见 run_other.go)——
-// 不做静默放行, 也不假装支持; cgroup/rlimit 移植见 README「平台」一节。
+// 平台后端(同一个二进制, 按 GOOS 选实现):
+//   - Windows: Job Object, 整棵进程树生效 —— jobs_windows.go
+//   - Linux:   cgroup v2 (cpu.max / memory.max / io.max / pids.max) —— cgroup_linux.go
+//   - macOS:   rlimit + nice + 占空比挂起(系统没有 cgroup) —— run_darwin.go
+//
+// 每个后端能精确到什么程度、哪条限制在哪个平台上做不到, 写在 README「平台与语义」一节;
+// 做不到的选项一律明确报错退出, 不做静默放行(除非显式 --best-effort)。
 //
 // 边界(与 C 版一致, README 有详细说明):
-//   - --io 只对无缓冲/写穿透 IO 精确生效; 默认缓存写(7z 等)的回写会逃逸,
-//     磁盘仍会爆发。缓存写场景可用 --cpu 顶当 IO 节流阀(见 README)。
-//   - --mem 是 commit(虚拟内存提交)口径硬顶; RSS 只有软限。
-//   - 网络带宽/统一磁盘 IO 需要签名内核驱动, 用户态做不到。
-//   - --iops 面向 HDD 保护磁头: 限的是「物理盘设备层事务数/秒」(其他程序也计入),
-//     大文件事务少几乎不受影响, 大量小文件被削得最狠。冻结不分盘: 任一盘超标时
-//     整棵树(含另一盘的 IO)一起停。目标值按「能接受的顺序吞吐 ÷ 平均 IO 大小」倒推。
-//   - --timeout 按墙钟计时(限速冻结的时间也算), 到期 TerminateJobObject 整棵树,
-//     退出码 124(与 coreutils timeout 一致)。
+//   - --io:无缓冲/写穿透 IO 精确生效; Windows 上默认缓存写的回写会逃逸(Linux 不会)。
+//   - --mem:Windows 是 commit 口径硬顶;Linux 用 RLIMIT_DATA(私有匿名内存, 近似 commit);
+//     macOS 只有 rlimit 近似。
+//   - --iops 面向 HDD 保护磁头: 限的是「设备层事务数/秒」(Windows 是整盘口径),
+//     大文件事务少几乎不受影响, 大量小文件被削得最狠。
+//   - --timeout 按墙钟计时, 到期整棵树终止, 退出码 124(与 coreutils timeout 一致)。
 package main
 
 import (
 	"math"
 	"os"
-	"runtime"
 	"strconv"
 	"strings"
 	"time"
@@ -38,7 +37,8 @@ type limits struct {
 	memTotal    uintptr
 	ioMBps      float64
 	ioIops      float64
-	iopsDrives  []string // 只盯这些盘(小写盘符); 空 = 所有固定卷
+	ioDrives    []string // --io 只盯这些设备(仅能按设备限速的后端); 空 = 所有物理盘
+	iopsDrives  []string // --iops 只盯这些设备; 空 = 所有物理盘
 	timeout     time.Duration
 	haveTmout   bool
 	procs       uint32
@@ -49,7 +49,12 @@ type limits struct {
 	ioPrio      string
 	haveIoPrio  bool
 	killOnClose bool
+	bestEffort  bool
 }
+
+// shimMarker: 子进程「exec 前」的设置(rlimit/nice/亲和性)由本程序重入自己完成,
+// 因为 Go 的 os/exec 没有 pre-exec 钩子。见 shim_other.go。
+const shimMarker = "__limit_shim__"
 
 // ---------- 解析(与 C 版语义一致) ----------
 
@@ -152,23 +157,19 @@ func parseDuration(s string) (time.Duration, bool) {
 	return d, true
 }
 
-// parseDriveList 吃掉参数流里连续的盘符 token(形如 D: / D / all), 返回小写盘符和消耗个数。
-// 多盘监控靠它: --iops 200 D: E: 表示「这两盘任一超 200 事务/s 就压」。
+// parseDriveList 吃掉参数流里连续的设备 token, 返回规范名和消耗个数。
+// 什么算设备 token 由平台决定(platformDriveToken): Windows 认盘符 D:, Linux 认
+// 真实块设备名 sda / nvme0n1(必须在 /sys/block 里存在), macOS 不支持设备级限速。
+// 多设备限制靠它: --iops 200 D: E: 表示「这两盘任一超 200 事务/s 就压」。
 func parseDriveList(args []string) ([]string, int) {
 	var out []string
 	n := 0
 	for _, a := range args {
-		t := strings.TrimSpace(a)
-		if strings.EqualFold(t, "all") {
-			out = append(out, "all")
-			n++
-			continue
-		}
-		d := strings.TrimSuffix(t, ":")
-		if len(d) != 1 || !((d[0] >= 'a' && d[0] <= 'z') || (d[0] >= 'A' && d[0] <= 'Z')) {
+		name, ok := platformDriveToken(a)
+		if !ok {
 			break
 		}
-		out = append(out, strings.ToLower(d))
+		out = append(out, name)
 		n++
 	}
 	return out, n
@@ -191,37 +192,32 @@ func quoteArg(a string) string {
 }
 
 func usage(me string) {
-	eprintf("limit - 通用程序资源限制器 (Windows: Job Object, 整棵进程树生效)\n\n")
+	eprintf("limit - 通用程序资源限制器 (后端: %s)\n\n", backendDesc)
 	eprintf("用法: %s [选项] -- <命令> [参数...]\n\n", me)
-	eprintf("选项:\n")
+	eprintf("通用选项:\n")
 	eprintf("  --cpu <百分比>      CPU 硬顶, 如 25%% (1%%..100%%, 相对整机算力)\n")
-	eprintf("  --mem <大小>        单进程 commit 内存硬顶, 如 512M / 4G\n")
-	eprintf("  --mem-total <大小>  整棵树 commit 内存硬顶\n")
-	eprintf("  --io <MB/s>         磁盘 IO 速率(读写合计; 无缓冲/直写精确生效, 缓冲写穿透)\n")
-	eprintf("                      缓冲写程序(robocopy/xcopy 默认)的数据写不受限, robocopy 加 /J 走无缓冲\n")
-	eprintf("  --iops <次数/s> [盘...]  限「寻道频率」= 物理盘设备层事务数/秒(免管理员)\n")
-	eprintf("                      不给盘符 = 所有固定卷; 也可 --iops 200 D: E: 只盯这两盘\n")
-	eprintf("                      任一被盯的盘超目标就冻结整棵树; 同一物理盘只算一次\n")
-	eprintf("                      顺序大文件事务少 → 几乎无感; 大量小文件事务多 → 压得最狠\n")
-	eprintf("                      注意: 靠占空比挂起/恢复进程实现, 极小概率让目标卡在内核等待(实测出现过);\n")
-	eprintf("                      大文件负载本来就不需要它, 只想让路请用 --io-prio verylow(不挂起)\n")
-	eprintf("                      吞吐天花板 ≈ 目标 × 平均 IO 大小(200/s: 4KB≈0.8MB/s, 1MB≈200MB/s)\n")
-	eprintf("  --procs <个数>      进程数上限\n")
+	eprintf("  --mem <大小>        单进程内存硬顶, 如 512M / 4G\n")
+	eprintf("  --mem-total <大小>  整棵树内存硬顶\n")
+	eprintf("  --io <MB/s>         磁盘 IO 速率上限(读写合计)\n")
+	eprintf("  --iops <次数/s> [盘...]  设备层事务数/秒上限(≈ HDD 寻道频率)\n")
+	eprintf("  --procs <个数>      进程数上限(整棵树)\n")
 	eprintf("  --affinity <掩码>   CPU 亲和性, 如 0x0F 或 0,2-5\n")
 	eprintf("  --prio <级别>       idle|below|normal|above|high\n")
-	eprintf("  --io-prio <级别>    IO 优先级 verylow|low|normal|high —— 让路给其他程序, 不挂起进程(最安全)\n")
+	eprintf("  --io-prio <级别>    verylow|low|normal|high —— 让路给其他程序, 不挂起进程\n")
 	eprintf("  --timeout <时长>    超时后终止整棵树并返回 124, 如 90s / 10m / 1h(纯数字=秒)\n")
 	eprintf("  --no-kill-on-close  limit 被杀时不让子进程陪葬(默认陪葬)\n")
-	eprintf("\n示例: %s --cpu 25%% --mem 2G -- 7z x big.7z -oD:\\out\n", me)
-	eprintf("      %s --io 50 -- robocopy S:\\ D:\\ /E /J\n", me)
-	eprintf("      %s --iops 200 D: E: -- robocopy S:\\ D:\\backup /E   (任一盘超 200 事务/s 就压)\n", me)
-	eprintf("      %s --timeout 2h -- robocopy S:\\ D:\\backup /E /J    (2 小时后强制收工)\n", me)
-	eprintf("      %s --io-prio verylow -- robocopy S:\\ D:\\backup /E /J (后台慢慢拷, 不抢前台 IO)\n", me)
+	usagePlatform(me)
+	eprintf("\n示例:\n")
+	usageExamples(me)
 }
 
 // ---------- main ----------
 
 func main() {
+	// shim 重入: 只做 exec 前的 rlimit/nice/亲和性设置, 然后 exec 真正的命令。
+	if len(os.Args) > 1 && os.Args[1] == shimMarker {
+		os.Exit(shimExec(os.Args[2:]))
+	}
 	os.Exit(run())
 }
 
@@ -269,6 +265,13 @@ optLoop:
 				return 2
 			}
 			L.ioMBps = v
+			// 能按设备限速的后端(Linux)允许跟一串设备名; 其他后端这串不会被吃掉
+			if ioAcceptsDevices {
+				if drives, n := parseDriveList(args[i+2:]); n > 0 {
+					L.ioDrives = append(L.ioDrives, drives...)
+					i += n
+				}
+			}
 			i += 2
 		case a == "--iops" && i+1 < len(args):
 			v, err := strconv.ParseFloat(args[i+1], 64)
@@ -331,6 +334,9 @@ optLoop:
 		case a == "--no-kill-on-close":
 			L.killOnClose = false
 			i++
+		case a == "--best-effort":
+			L.bestEffort = true
+			i++
 		case a == "-h" || a == "--help":
 			usage(os.Args[0])
 			return 0
@@ -342,12 +348,5 @@ optLoop:
 		usage(os.Args[0])
 		return 2
 	}
-
-	// 非 Windows: 选项照常解析(--help 可用), 到执行这一步明确报错。
-	if runtime.GOOS != "windows" {
-		eprintf("[limit] 此平台 (%s/%s) 不支持: 限制机制是 Windows Job Object, 暂无 cgroup/rlimit 移植。\n", runtime.GOOS, runtime.GOARCH)
-		eprintf("[limit] 未执行目标命令(不静默放行): %s\n", strings.Join(args[i:], " "))
-		return 1
-	}
-	return runWindows(&L, args[i:])
+	return runPlatform(&L, args[i:])
 }
