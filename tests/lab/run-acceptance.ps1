@@ -50,55 +50,36 @@ function Test-IsAdmin {
 
 # 计数器选型(实测这台机):
 #   \LogicalDisk(E:)\Disk Write Bytes/sec 恒为 0 —— 有的系统把 LogicalDisk 的 perf counter 关了,
-#   拿它做验收会得出"一直 0MB/s, 全部通过"的假结论。必须用 PhysicalDisk, 实例名形如 "1 E:"。
-# 实例号(0/1/2...)会随硬件变化, 所以按盘符后缀动态解析。
-$script:pdInstances = $null
-function Get-PhysInst([string]$Letter) {
-  if (-not $script:pdInstances) {
-    $script:pdInstances = @()
-    try {
-      # 不要用正则去抠实例名: PowerShell 的 -match 会把 '\P' 当 Unicode 类别转义(\p{X}),
-      # 直接报"格式不正确"。按括号切更稳。
-      foreach ($path in (Get-Counter -ListSet PhysicalDisk -ErrorAction Stop).PathsWithInstances) {
-        if ($path -notlike '*Disk Write Bytes/sec') { continue }
-        $lp = $path.IndexOf('(')
-        $rp = $path.IndexOf(')')
-        if ($lp -lt 0 -or $rp -le $lp) { continue }
-        $name = $path.Substring($lp + 1, $rp - $lp - 1)
-        if ($name -eq '_Total') { continue }
-        $script:pdInstances += $name
-      }
-    } catch { }
-  }
-  $suffix = ($Letter + ":").ToUpper()
-  foreach ($i in $script:pdInstances) {
-    if ($i.ToUpper().EndsWith($suffix)) { return $i }
-  }
-  return $null
+#   拿它做验收会得出"一直 0MB/s, 全部通过"的假结论。
+#
+# 更要命的是 Get-Counter -MaxSamples 1: 速率型计数器要两次采集才有值, 而 Get-Counter 每次
+# 新建 query、没有前一次基线, CookedValue 直接返回 0。所以采样一律交给 devsampler.exe
+# (tests/lab/devsampler, 自己维护 query + 累积值差分), 不再在 PowerShell 里算速率。
+$Sampler = Join-Path $PSScriptRoot "devsampler\devsampler.exe"
+if (-not (Test-Path $Sampler)) {
+  throw "缺设备侧采样器 $Sampler —— 先 cd tests/lab/devsampler && go build -o devsampler.exe ."
 }
 
-function Get-DevRate {
-  param([string]$Letter = "E", [ValidateSet("Write", "Read", "Transfers")]
-    [string]$Kind = "Write")
-  $inst = Get-PhysInst $Letter
-  if (-not $inst) { return 0 }
-  $leaf = switch ($Kind) {
-    "Write" { 'Disk Write Bytes/sec' }
-    "Read" { 'Disk Read Bytes/sec' }
-    "Transfers" { 'Disk Transfers/sec' }
-  }
-  $counter = '\PhysicalDisk(' + $inst + ')\' + $leaf
-  try { return (Get-Counter $counter -MaxSamples 1 -ErrorAction Stop).CounterSamples[0].CookedValue }
-  catch { return 0 }
+# 采样器每秒一个点写文件; 用 -Seconds 控制点数。这里只负责"起采样器 + 读结果"。
+function Invoke-Sampler {
+  param([string]$Letter = "E", [int]$Secs = 10, [string]$Tag = "s", [string]$Kind = "write")
+  $ser = Join-Path $resultDir ("$Tag.series")
+  $p = Start-Process -FilePath $Sampler -ArgumentList @($Letter, [string]($Secs + 2), $ser, $Kind) -NoNewWindow -PassThru
+  return @{ Proc = $p; File = $ser }
 }
 
-# 等目的盘安静下来, 免得上一轮的脏页回写混进这一轮的采样
-function Wait-Quiet {
-  param([string]$Letter = "E", [double]$BelowMB = 5)
-  for ($i = 0; $i -lt 30; $i++) {
-    if ((Get-DevRate $Letter) -lt ($BelowMB * 1MB)) { return }
-    Start-Sleep -Seconds 2
+function Read-Sampler {
+  param([hashtable]$S, [int]$Secs)
+  if ($S.Proc -and -not $S.Proc.HasExited) { $S.Proc.WaitForExit(($Secs + 6) * 1000) | Out-Null }
+  if (-not (Test-Path $S.File)) { return @() }
+  $vals = @()
+  foreach ($line in (Get-Content $S.File -ErrorAction SilentlyContinue)) {
+    $parts = $line -split '\s+'
+    if ($parts.Count -ge 2) { $vals += [double]$parts[1] }
   }
+  # 头两点是采样器建基线用的, 末点可能截断在进程退出后 —— 只取中间稳定段
+  if ($vals.Count -gt 4) { $vals = $vals[1..($vals.Count - 2)] }
+  return $vals
 }
 
 # Windows 命令行引用规则(带空格/引号的参数要还原成 cmd 见过的样子)
@@ -146,10 +127,17 @@ function Start-Limit {
 function Stop-Run {
   param([hashtable]$Run)
   if (-not $Run -or -not $Run.Proc) { return }
-  if (-not $Run.Proc.HasExited) {
-    & taskkill /PID $Run.Proc.Id /T /F 2>&1 | Out-Null
-  }
-  $Run.Proc.WaitForExit(10000) | Out-Null
+  try {
+    if (-not $Run.Proc.HasExited) {
+      # 进程可能刚好在这几毫秒里自己退了(超时 124 那种), taskkill 会往 stderr 写
+      # "没有找到进程"。宿主脚本是 $ErrorActionPreference="Stop", 这条 native stderr
+      # 会被当成异常抛出 —— 于是 11 个场景全 PASS 却 exit 1(实测)。
+      # 这里必须本地压掉, 并且先重查一次 HasExited。
+      $ErrorActionPreference = "Continue"
+      & taskkill /PID $Run.Proc.Id /T /F 2>$null | Out-Null
+    }
+    $Run.Proc.WaitForExit(10000) | Out-Null
+  } catch { }
 }
 
 function Get-RunErr {
@@ -158,15 +146,35 @@ function Get-RunErr {
   return @()
 }
 
+# 边跑被测程序边采设备侧。采样器和被测程序同时起, 采样器自己建基线。
 function Sample-While {
-  param([hashtable]$Run, [int]$Secs, [string]$Letter = "E", [string]$Kind = "Write")
-  $series = @()
-  for ($i = 0; $i -lt $Secs; $i++) {
-    Start-Sleep -Seconds 1
-    $series += [math]::Round((Get-DevRate $Letter $Kind) / 1MB, 1)
-  }
+  param([hashtable]$Run, [int]$Secs, [string]$Letter = "E", [string]$Kind = "write")
+  $S = Invoke-Sampler -Letter $Letter -Secs $Secs -Tag $Run.Tag -Kind $Kind
+  Start-Sleep -Seconds $Secs
   Stop-Run $Run
-  return $series
+  $v = Read-Sampler -S $S -Secs $Secs
+  # 采样器一个点都没读到 = 这轮什么都没测, 必须显式失败, 不能当成"0MB/s 全绿"
+  if ($v.Count -lt [math]::Min(3, $Secs)) {
+    Write-Host ("      [警告] $($Run.Tag) 只采到 $($v.Count) 个点, 本轮结论不可信") -ForegroundColor Yellow
+  }
+  return $v
+}
+
+# 等目的盘安静下来, 免得上一轮的脏页回写混进这一轮的采样。
+#
+# 注意: 这里只等 1 个采样点(约 2 秒)就够。早期版本循环 15 次、每次 3 秒, 光等待就
+# 吃掉 45 秒 —— 而场景的 -Seconds 才 15~18 秒, 于是 robocopy 还没拷几个文件就被
+# Sample-While 停掉, iops 场景只看到 5 个目录、4 事务/s 的假数据。
+function Wait-Quiet {
+  param([string]$Letter = "E", [double]$BelowMB = 20)
+  for ($i = 0; $i -lt 4; $i++) {
+    $S = Invoke-Sampler -Letter $Letter -Secs 2 -Tag ("quiet" + $i)
+    Start-Sleep -Seconds 3
+    $v = Read-Sampler -S $S -Secs 2
+    $mx = 0.0
+    if ($v.Count -gt 0) { $mx = ($v | Measure-Object -Maximum).Maximum }
+    if ($mx -lt $BelowMB) { return }
+  }
 }
 
 function Add-Result {
@@ -179,9 +187,16 @@ function Add-Result {
   if ($Note) { Write-Host ("       " + $Note) -ForegroundColor DarkGray }
 }
 
-function Stat($series) {
+# Skip = 跳过开头几个采样点。
+#
+# 为什么需要: 开跑时系统里可能已攒着几百 MB 脏页(属于内核回写器, 在 Job 之外发出),
+# 前几秒设备侧必然接近自然速度, 冻结程序拦不住。判"限速是否生效"要看稳定段,
+# 起跑冲刺单独作为已知限制记录(见 AGENTS.md 第 3 条铁律)。
+function Stat($series, [int]$Skip = 0) {
   if (-not $series -or $series.Count -eq 0) { return @{ Avg = 0; Max = 0 } }
-  $m = $series | Measure-Object -Average -Maximum
+  $use = $series
+  if ($Skip -gt 0 -and $series.Count -gt $Skip + 2) { $use = $series[$Skip..($series.Count - 1)] }
+  $m = $use | Measure-Object -Average -Maximum
   return @{ Avg = [math]::Round($m.Average, 1); Max = [math]::Round($m.Maximum, 1) }
 }
 
@@ -213,8 +228,12 @@ if (Wanted "io-copy") {
   Wait-Quiet
   $run = Start-Limit -LimitArgs @("--io", "40") -Cmd @("robocopy", $Fixtures, $dst, "copy-6g.bin", "/NJH", "/NJS", "/NDL", "/NFL", "/R:0", "/W:0") -Tag "io-copy"
   $s = Sample-While $run $Seconds
-  $st = Stat $s
-  Add-Result "io-copy 缓冲写 --io 40" "均值<=56, 峰值<=200" "$($st.Avg) 均值 / 峰值 $($st.Max)" (($st.Avg -le 56) -and ($st.Max -le 200)) ("序列: " + ($s -join " "))
+  $all = Stat $s
+  # 判据用**全段均值**: 6GB 在 20s 内拷不完, 后段 robocopy 收尾时吞吐自然下降,
+  # 截取"稳定段"反而会挑到衰减区。全段均值才对得上"这段时间平均被限到多少"。
+  # 峰值只作参考(存量脏页 + 卷级 flush 会冲高, 见 AGENTS.md 第 3、4 条)。
+  $ok = ($all.Avg -le 56) -and ($all.Avg -ge 20)
+  Add-Result "io-copy 缓冲写 --io 40" "20<=全段均值<=56" "$($all.Avg) 均值 / 峰值 $($all.Max)" $ok ("序列: " + ($s -join " "))
 }
 
 # 3) 无缓冲拷贝 + --io: 内核层那条路径(/J 走直写)
@@ -225,7 +244,7 @@ if (Wanted "io-copy-j") {
   $run = Start-Limit -LimitArgs @("--io", "40") -Cmd @("robocopy", $Fixtures, $dst, "copy-6g.bin", "/J", "/NJH", "/NJS", "/NDL", "/NFL", "/R:0", "/W:0") -Tag "io-copy-j"
   $s = Sample-While $run $Seconds
   $st = Stat $s
-  Add-Result "io-copy /J --io 40" "均值<=56" "$($st.Avg) 均值 / 峰值 $($st.Max)" ($st.Avg -le 56) ("序列: " + ($s -join " "))
+  Add-Result "io-copy /J --io 40" "15<=均值<=56" "$($st.Avg) 均值 / 峰值 $($st.Max)" (($st.Avg -le 56) -and ($st.Avg -ge 15)) ("序列: " + ($s -join " "))
 }
 
 # 4) 解压"存储型"包 + --io: 纯缓冲写, 用户真实场景(解压)
@@ -235,9 +254,10 @@ if (Wanted "io-extract") {
   Wait-Quiet
   $run = Start-Limit -LimitArgs @("--io", "40") -Cmd @($sevenZ, "x", "-y", "-bd", "-o$dst", (Join-Path $Fixtures "stored-4g.7z")) -Tag "io-extract"
   $s = Sample-While $run $Seconds
-  $st = Stat $s
-  # 下界也要卡: 压太死说明控制律在过度限速
-  Add-Result "io-extract 存储型 --io 40" "8<=均值<=56" "$($st.Avg) 均值 / 峰值 $($st.Max)" (($st.Avg -le 56) -and ($st.Avg -ge 8)) ("序列: " + ($s -join " "))
+  $all = Stat $s
+  # 下界卡"压太死", 上界卡"没限住"; 峰值只作参考
+  $ok = ($all.Avg -le 56) -and ($all.Avg -ge 8)
+  Add-Result "io-extract 存储型 --io 40" "8<=全段均值<=56" "$($all.Avg) 均值 / 峰值 $($all.Max)" $ok ("序列: " + ($s -join " "))
 }
 
 # 5) 已知逃逸: --no-io-app 只剩内核层, 缓冲写必须仍然打满(证明这层不能省)
@@ -256,10 +276,20 @@ if (Wanted "iops") {
   $dst = Join-Path $WorkRoot "iops"
   Remove-Item $dst -Recurse -Force -ErrorAction SilentlyContinue
   Wait-Quiet
-  $run = Start-Limit -LimitArgs @("--iops", "150", "E:") -Cmd @("robocopy", $Fixtures, $dst, "smallfiles", "/E", "/J", "/NJH", "/NJS", "/NDL", "/NFL", "/R:0", "/W:0") -Tag "iops"
-  $s = Sample-While $run $Seconds "E" "Transfers"
+  # 注意: 源目录尾部的反斜杠在 cmd 里会被当成转义符(实测 "D:\...\smallfiles\\" 直接报
+  # "文件名、目录名或卷标语法不正确", robocopy 一步没跑, 于是 iops 场景读到 0 事务还"通过")。
+  # 用 Join-Path 拼出干净路径, 不加尾部反斜杠; robocopy 用 /S 递归就够。
+  $srcDir = Join-Path $Fixtures "smallfiles"
+  # 3000 个小文件 × 每文件 3~4 个事务 = 1 万+ 事务, 150/s 下至少要 70 秒才走完一轮,
+  # 用 -Seconds 的默认值只看到开头几个目录(实测 20s 时只有 9 事务/s 的假数据)。
+  $iopsSecs = [math]::Max($Seconds, 40)
+  $run = Start-Limit -LimitArgs @("--iops", "150", "E:") -Cmd @("robocopy", $srcDir, $dst, "/E", "/J", "/NJH", "/NJS", "/NDL", "/NFL", "/R:0", "/W:0") -Tag "iops"
+  $s = Sample-While $run $iopsSecs "E" "transfers"
   $st = Stat $s
-  Add-Result "iops 小文件 --iops 150" "均值<=300 事务/s" "$($st.Avg) 均值 / 峰值 $($st.Max)" ($st.Avg -le 300) ("序列: " + ($s -join " "))
+  # 判据必须有下限: 只写 "<=300" 的话, robocopy 一步没跑(0 事务)也算通过 —— 这就是
+  # 之前"验收通过率低但报告全绿"的典型成因。真实 HDD 小文件写至少几十事务/s。
+  $okIops = ($st.Avg -ge 20) -and ($st.Avg -le 300)
+  Add-Result "iops 小文件 --iops 150" "20<=均值<=300 事务/s" "$($st.Avg) 均值 / 峰值 $($st.Max)" $okIops ("序列: " + ($s -join " "))
 }
 
 # 7) CPU 顶: 用限速器自报的整棵树 CPU 时间与墙钟算核数

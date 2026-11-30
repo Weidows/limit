@@ -38,6 +38,41 @@ if ($Force -or (Size-MB $stored) -lt 4000) {
   Remove-Item $tmp -Force -ErrorAction SilentlyContinue
 }
 
+# ---------- 2) 真压缩包: 大体积 + 真 LZMA 成员, 测 --io 对解压路径的限速 ----------
+# 和上面的"存储型"互补: 存储型成员不压 CPU, 真压缩包解压会同时产生 CPU 与缓冲写。
+# (注意: 别指望它当 CPU 对照组 —— 实测 2GB 解压只要 2.5 秒, 解码并不慢; 见下面注释。)
+#
+# 源数据必须用 mkdata 生成, 不能 `fsutil file createnew`:
+#   全零文件 LZMA 压出来只有几百 KB, 等于没测。
+#
+# 实测记录(别把它当"CPU 密集解压"用): mkdata 2GB 源 → 1152MB 包, 解压只要 2.5 秒
+# (830MB/s), 说明 7z 的 LZMA2 解码在这类数据上并不慢,"解压吃 CPU"这个假设是错的。
+# 这个固件现在的用途是**大体积真压缩包**(测 --io 对解压路径的限速), 不是 CPU 对照组;
+# 要比 CPU 负载请直接用 tests\burn.exe。
+#
+# 压缩级别取 -mx1: 实测 256MB 源 mx1 要 1.6s、mx5 要 131s, 而产物大小几乎一样
+# (143/141/134MB) —— 熵已经决定了压缩比, 提高级别只是白烧时间。2GB 源 mx1 约 13 秒。
+$mkdata = Join-Path $PSScriptRoot "mkdata\mkdata.exe"
+if (-not (Test-Path $mkdata)) {
+  Write-Host "[fixtures] 编译 mkdata ..."
+  Push-Location (Join-Path $PSScriptRoot "mkdata")
+  & go build -trimpath -o mkdata.exe .
+  Pop-Location
+  if (-not (Test-Path $mkdata)) { throw "编译 mkdata 失败, 需要 Go 工具链" }
+}
+$lzma = Join-Path $fix "lzma-2g.7z"
+if ($Force -or (Size-MB $lzma) -lt 900) {
+  Write-Host "[fixtures] 生成 lzma-2g.7z (2GB 源, LZMA -mx1) ..."
+  $tmp = Join-Path $env:TEMP "limit-fixture-lzma.bin"
+  Remove-Item $tmp -Force -ErrorAction SilentlyContinue
+  & $mkdata $tmp 2147483648
+  if ($LASTEXITCODE -ne 0 -or -not (Test-Path $tmp)) { throw "mkdata 生成源文件失败" }
+  if (Test-Path $lzma) { Remove-Item $lzma -Force }
+  & $sevenZ a -t7z -mx1 -bd -bso0 -bsp0 $lzma $tmp
+  if ($LASTEXITCODE -ne 0) { throw "7z 压缩 lzma-2g.7z 失败, 退出码 $LASTEXITCODE" }
+  Remove-Item $tmp -Force -ErrorAction SilentlyContinue
+}
+
 # ---------- 3) 大文件: 拷贝类测试(robocopy 缓冲 / /J 无缓冲) ----------
 $big = Join-Path $fix "copy-6g.bin"
 if ($Force -or (Size-MB $big) -lt 6000) {
@@ -61,6 +96,22 @@ if ($Force -or -not (Test-Path $small) -or (Get-ChildItem $small -File -ErrorAct
   }
 }
 
+# ---------- 收尾校验: 一个 0 字节的固件等于"什么都没测" ----------
+# 踩过的坑: 7z 失败时脚本照样 exit 0, lzma-2g.7z 留下 0 字节, 后面的场景拿空文件跑,
+# 结论全是假的。所以这里逐个查, 不对就非零退出。
+$expect = @{
+  "stored-4g.7z" = 4000
+  "lzma-2g.7z"   = 900
+  "copy-6g.bin"  = 6000
+}
+$bad = @()
+foreach ($k in $expect.Keys) {
+  $mb = Size-MB (Join-Path $fix $k)
+  if ($mb -lt $expect[$k]) { $bad += "$k 只有 $mb MB (应 >= $($expect[$k]) MB)" }
+}
+$smallCount = (Get-ChildItem $small -Recurse -File -ErrorAction SilentlyContinue).Count
+if ($smallCount -lt 3000) { $bad += "smallfiles 只有 $smallCount 个文件 (应 3000)" }
+
 Write-Host "[fixtures] 就绪:"
 Get-ChildItem $fix | ForEach-Object {
   if ($_.PSIsContainer) {
@@ -70,3 +121,9 @@ Get-ChildItem $fix | ForEach-Object {
     "  {0,-16} {1,8:N0} MB" -f $_.Name, ($_.Length / 1MB)
   }
 }
+if ($bad.Count -gt 0) {
+  Write-Host "[fixtures] 固件不完整:" -ForegroundColor Red
+  $bad | ForEach-Object { Write-Host "  - $_" -ForegroundColor Red }
+  exit 1
+}
+Write-Host "[fixtures] 校验通过"
