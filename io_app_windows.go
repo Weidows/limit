@@ -42,9 +42,22 @@ import (
 type diskWriteProbe struct {
 	query uintptr
 	count uintptr
+	want  []string // 只统计这些盘符(如 ["E"]); 空 = 所有物理盘
 }
 
-func newDiskWriteProbe() *diskWriteProbe {
+// diskNameMatches 判断 PhysicalDisk 实例名("1 E:" / "2 E: F:")是否命中点名的盘符。
+func diskNameMatches(name string, want []string) bool {
+	for _, w := range want {
+		suffix := strings.ToUpper(strings.TrimSuffix(w, ":")) + ":"
+		u := strings.ToUpper(name)
+		if u == suffix || strings.HasSuffix(u, " "+suffix) {
+			return true
+		}
+	}
+	return false
+}
+
+func newDiskWriteProbe(drives []string) *diskWriteProbe {
 	if err := procPdhGetRawArray.Find(); err != nil {
 		return nil
 	}
@@ -63,10 +76,21 @@ func newDiskWriteProbe() *diskWriteProbe {
 		return nil
 	}
 	procPdhCollectQuery.Call(q) // 建基线
-	return &diskWriteProbe{query: q, count: c}
+	var want []string
+	for _, d := range drives {
+		d = strings.TrimRight(strings.TrimSpace(d), ":")
+		if len(d) == 1 {
+			want = append(want, d)
+		}
+	}
+	return &diskWriteProbe{query: q, count: c, want: want}
 }
 
-// total 返回所有物理盘累计写入字节之和(_total 实例跳过, 免得重复计)。
+// total 返回累计写入字节之和。
+//
+// 只统计 p.want 里点名的盘符: 早前对所有物理盘求和, 结果 C/D/F 上的系统写入
+// (日志、索引、其他程序)也全算成"我们的超额", 于是 --io 40 被压到 22MB/s 还在
+// 不停冻结 —— 实测 6GB 拷了 278 秒。want 为空时才退化为全盘求和。
 func (p *diskWriteProbe) total() (uint64, bool) {
 	if r, _, _ := procPdhCollectQuery.Call(p.query); r != 0 {
 		return 0, false
@@ -89,7 +113,11 @@ func (p *diskWriteProbe) total() (uint64, bool) {
 		// 注意: 不要按 Raw.CStatus 过滤 —— 频率计数器在"数据还没刷新"时会返回
 		// PDH_CSTATUS_INVALID_DATA, 但 FirstValue 里的累积值依然有效;
 		// 过滤掉就变成绝大多数采样点读不到数(实测设备侧反馈因此整层失效)。
-		if strings.EqualFold(strings.TrimSpace(utf16PtrToString(items[i].Name)), "_total") {
+		name := strings.TrimSpace(utf16PtrToString(items[i].Name))
+		if strings.EqualFold(name, "_total") {
+			continue
+		}
+		if len(p.want) > 0 && !diskNameMatches(name, p.want) {
 			continue
 		}
 		if v := items[i].Raw.FirstValue; v > 0 {
@@ -104,6 +132,66 @@ func (p *diskWriteProbe) close() {
 	if p != nil {
 		procPdhCloseQuery.Call(p.query)
 	}
+}
+
+// dirtyProbe 常驻查询脏页(Modified Page List)字节数。
+//
+// 为什么需要它: 只压"应用产出速率"是不够的 —— 实测应用侧稳定在 40MB/s(等于目标),
+// 但脏页会一路积压到 800MB, 然后 lazy writer 一次性吐出去, 磁盘瞬间 172~246MB/s。
+// 所以刷盘层要盯的是**脏页积压量**, 不是"有没有新产出": 冻结期间没有新产出, 但积压还在,
+// 必须继续催。
+//
+// 不能每次新建 query: 那要 open+add+collect+sleep(20ms)+collect, 每秒 50 次, 既慢又
+// 容易被 PDH 拒(实测刷盘线程因此一次都没触发, 日志里 flush-debug 零输出)。
+// \Memory\Modified Page List Bytes 是瞬时值(RAWCOUNT), 常驻 query 每次 collect 后
+// 直接读 FirstValue 即可, 不需要两次采集。
+type dirtyProbe struct {
+	query uintptr
+	count uintptr
+}
+
+func newDirtyProbe() *dirtyProbe {
+	if procPdhGetRawArray.Find() != nil {
+		return nil
+	}
+	var q uintptr
+	if r, _, _ := procPdhOpenQuery.Call(0, 0, uintptr(unsafe.Pointer(&q))); r != 0 {
+		return nil
+	}
+	p16, err := syscall.UTF16PtrFromString(`\Memory\Modified Page List Bytes`)
+	if err != nil {
+		procPdhCloseQuery.Call(q)
+		return nil
+	}
+	var c uintptr
+	if r, _, _ := procPdhAddCounter.Call(q, uintptr(unsafe.Pointer(p16)), 0, uintptr(unsafe.Pointer(&c))); r != 0 {
+		procPdhCloseQuery.Call(q)
+		return nil
+	}
+	procPdhCollectQuery.Call(q)
+	return &dirtyProbe{query: q, count: c}
+}
+
+func (p *dirtyProbe) read() (uint64, bool) {
+	if r, _, _ := procPdhCollectQuery.Call(p.query); r != 0 {
+		return 0, false
+	}
+	var size, count uint32
+	procPdhGetRawArray.Call(p.count,
+		uintptr(unsafe.Pointer(&size)), uintptr(unsafe.Pointer(&count)), 0)
+	if size == 0 || count == 0 {
+		return 0, false
+	}
+	buf := make([]byte, size)
+	if r, _, _ := procPdhGetRawArray.Call(p.count,
+		uintptr(unsafe.Pointer(&size)), uintptr(unsafe.Pointer(&count)),
+		uintptr(unsafe.Pointer(&buf[0]))); r != 0 {
+		return 0, false
+	}
+	items := unsafe.Slice((*pdhRawCounterItem)(unsafe.Pointer(&buf[0])), int(count))
+	v := uint64(items[0].Raw.FirstValue)
+	runtime.KeepAlive(buf)
+	return v, true
 }
 
 // ---------- 主动刷盘: 把缓存里的脏页摊平到时间线上 ----------
@@ -214,21 +302,23 @@ func (f *volumeFlusher) close() {
 
 // ioAppLimiter 监视整个 Job 的累计读写字节, 超目标就占空比挂起。
 type ioAppLimiter struct {
-	job      syscall.Handle
-	target   float64 // 字节/秒(读写合计, 与 --io 语义一致)
-	frz      *freezer
-	sampler  *ioTreeSampler
-	disk     *diskWriteProbe
-	disk0    uint64
-	disk0OK  bool
-	devPrev  uint64
-	devPrevT time.Time
-	devTotal uint64
-	devMax   float64
-	flusher  *volumeFlusher
-	produced uint64   // 上次刷盘以来产出的字节(原子)
-	flushN   uint64   // 成功刷盘次数(原子)
-	drives   []string // 用户点名的盘(空 = 所有固定卷)
+	job       syscall.Handle
+	target    float64 // 字节/秒(读写合计, 与 --io 语义一致)
+	frz       *freezer
+	sampler   *ioTreeSampler
+	disk      *diskWriteProbe
+	disk0     uint64
+	disk0OK   bool
+	devPrev   uint64
+	devPrevT  time.Time
+	lastProdT time.Time // 最近一次看到产出的时刻(判"设备侧超额算不算我的")
+	devTotal  uint64
+	devMax    float64
+	flusher   *volumeFlusher
+	dirty     *dirtyProbe
+	produced  uint64   // 上次刷盘轮询以来产出的字节(原子)
+	flushN    uint64   // 成功刷盘次数(原子)
+	drives    []string // 用户点名的盘(空 = 所有固定卷)
 
 	start       time.Time
 	prevBytes   uint64
@@ -348,7 +438,7 @@ func newIoAppLimiter(job syscall.Handle, targetMBps float64, drives []string) *i
 func (s *ioAppLimiter) run(frz *freezer) func() *ioAppReport {
 	s.frz = frz
 	s.sampler = newIoTreeSampler(s.job)
-	s.disk = newDiskWriteProbe()
+	s.disk = newDiskWriteProbe(s.drives)
 	if s.disk != nil {
 		if v, ok := s.disk.total(); ok {
 			s.disk0, s.disk0OK = v, true
@@ -361,22 +451,34 @@ func (s *ioAppLimiter) run(frz *freezer) func() *ioAppReport {
 	if s.flusher == nil {
 		eprintf("[limit] 提示: 无法打开卷句柄(需要管理员权限), 只压应用产出; 磁盘仍可能被缓存刷写冲一下(平均值仍受限)\n")
 	} else {
-		// 不能只靠固定 ticker: 单次 FlushFileBuffers 可能要几百毫秒(等盘写完),
-		// ticker 会积压、脏页又攒起来。改成"有产出就催, 没产出就歇 50ms",
-		// 让刷盘节奏自然跟着磁盘速度走 —— 脏页始终只有几十毫秒的量。
+		// 刷盘节奏跟着**脏页积压量**走, 不是跟着"有没有新产出"走:
+		// 冻结期间没有新产出, 但之前攒下的脏页还在, 不管它就会一路积到 GB 级再由 lazy writer
+		// 一次性吐出(实测应用侧 40MB/s 稳如狗, 磁盘却冲到 172~246MB/s)。
+		// 阈值取 32MB: 够小, 保证吐出时不会成"一大波"; 又够大, 免得每个 tick 都刷。
+		s.dirty = newDirtyProbe()
 		go func() {
 			var fails int
+			var dirtyWarned bool
 			for {
 				select {
 				case <-s.stopCh:
 					return
 				default:
 				}
-				if atomic.LoadUint64(&s.produced) == 0 {
+				dirty, ok := uint64(0), false
+				if s.dirty != nil {
+					dirty, ok = s.dirty.read()
+				}
+				produced := atomic.LoadUint64(&s.produced)
+				atomic.StoreUint64(&s.produced, 0)
+				if !ok && produced == 0 {
 					time.Sleep(50 * time.Millisecond)
 					continue
 				}
-				atomic.StoreUint64(&s.produced, 0)
+				if ok && dirty < flushDirtyHigh(s.target) && produced == 0 {
+					time.Sleep(flushPollIdle)
+					continue
+				}
 				if !s.flusher.flush() {
 					if fails++; fails == 3 {
 						eprintf("[limit] 提示: 主动刷盘调用失败(卷句柄权限不足?), 磁盘峰值仍可能有缓存突发\n")
@@ -384,7 +486,12 @@ func (s *ioAppLimiter) run(frz *freezer) func() *ioAppReport {
 					time.Sleep(200 * time.Millisecond)
 					continue
 				}
+				fails = 0
 				atomic.AddUint64(&s.flushN, 1)
+				if !ok && !dirtyWarned {
+					dirtyWarned = true
+					eprintf("[limit] 提示: 读不到脏页计数, 刷盘只能按产出节奏走, 峰值可能偏高\n")
+				}
 			}
 		}()
 	}
@@ -427,6 +534,9 @@ func (s *ioAppLimiter) run(frz *freezer) func() *ioAppReport {
 			prev = cur
 			s.total += delta
 			atomic.AddUint64(&s.produced, delta)
+			if delta > 1<<16 {
+				s.lastProdT = now
+			}
 			rate := float64(delta) / dt
 			if rate > s.maxRate {
 				s.maxRate = rate
@@ -450,9 +560,13 @@ func (s *ioAppLimiter) run(frz *freezer) func() *ioAppReport {
 						if devRate > s.devMax {
 							s.devMax = devRate
 						}
-						// 只有本程序确实在产出时才把设备侧超额算到它头上,
-						// 否则别的程序写盘会把我们的目标饿死
-						if delta > 1<<20 {
+						// 只有本程序最近确实在产出时才把设备侧超额算到它头上,
+						// 否则别的程序写盘会把我们的目标饿死。
+						//
+						// 注意不能用"本 tick 的 delta": 设备侧 1s 才采样一次, 采样点常常
+						// 落在冻结窗口里(delta=0), 于是 173MB/s 的缓存刷写全被无视 ——
+						// 实测就是这样漏掉的。改成看"最近 2 个设备采样周期内有没有产出"。
+						if time.Since(s.lastProdT) < 2*devSampleEvery {
 							debtDev = debtAccrue(debtDev, dd, s.target, ddev)
 						}
 					}

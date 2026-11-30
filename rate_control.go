@@ -25,6 +25,19 @@ const (
 
 	devSampleEvery = 1000 * time.Millisecond // 设备侧计数器(PDH)一秒刷新一次, 采样比它快没有意义
 
+	// 刷盘层的两个门槛(见 io_app_windows.go 里 dirtyProbe 的注释):
+	//   flushDirtyHigh 脏页积压超过它就必须催一次 —— 太小让刷盘线程空转并过度限速,
+	//                  太大又会攒成一波突发。
+	//   flushPollIdle  没积压时的轮询间隔。
+	//
+	// 阈值随目标缩放, 但下限不能太小: 实测 --io 40 + 4MB 阈值时稳定段只有 12.5MB/s
+	// (目标 40), 因为每 100ms 就 FlushFileBuffers 一次, 磁盘光忙着刷、产出被反复打断。
+	// 16MB 是实测能同时满足"不攒成波"和"不压死吞吐"的取值。
+	flushDirtyHighMin = 16 << 20
+	flushDirtyHighMax = 64 << 20
+	flushDirtyWindow  = 400 * time.Millisecond
+	flushPollIdle     = 20 * time.Millisecond
+
 	// minDebtCap 是债务上限的绝对下限: 目标很小时(比如 --io 1), 突发量总有几 MB,
 	// 上限低于它就变成"永远在冻结", 反而不动了。
 	minDebtCap = 4 << 20
@@ -96,4 +109,20 @@ func meanRate(total uint64, elapsed time.Duration) float64 {
 		return 0
 	}
 	return float64(total) / elapsed.Seconds()
+}
+
+// flushDirtyHigh 是"该催刷盘了"的脏页阈值, 随目标缩放。
+//
+// 固定阈值的问题: --io 40 时 32MB 等于 0.8 秒的产出, 一次 FlushFileBuffers 在几十毫秒内
+// 吐完, 设备侧看到的仍是接近自然速度的尖峰。按"目标 × flushDirtyWindow"取, 单次吐出量
+// 就被限制在 200ms 的量级, 尖峰幅度和目标同数量级。
+func flushDirtyHigh(target float64) uint64 {
+	v := target * flushDirtyWindow.Seconds()
+	if v < flushDirtyHighMin {
+		return flushDirtyHighMin
+	}
+	if v > flushDirtyHighMax {
+		return flushDirtyHighMax
+	}
+	return uint64(v)
 }
