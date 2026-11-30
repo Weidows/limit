@@ -50,6 +50,7 @@ type limits struct {
 	haveIoPrio  bool
 	killOnClose bool
 	bestEffort  bool
+	noIoApp     bool // Windows: 关掉 --io 的应用级(占空比挂起)那层, 只留内核级
 }
 
 // shimMarker: 子进程「exec 前」的设置(rlimit/nice/亲和性)由本程序重入自己完成,
@@ -206,6 +207,7 @@ func usage(me string) {
 	eprintf("  --io-prio <级别>    verylow|low|normal|high —— 让路给其他程序, 不挂起进程\n")
 	eprintf("  --timeout <时长>    超时后终止整棵树并返回 124, 如 90s / 10m / 1h(纯数字=秒)\n")
 	eprintf("  --no-kill-on-close  limit 被杀时不让子进程陪葬(默认陪葬)\n")
+	eprintf("  --no-io-app         Windows: --io 只留内核那层(直写精确), 不要应用级占空比那层\n")
 	usagePlatform(me)
 	eprintf("\n示例:\n")
 	usageExamples(me)
@@ -333,6 +335,9 @@ optLoop:
 			i += 2
 		case a == "--no-kill-on-close":
 			L.killOnClose = false
+			i++
+		case a == "--no-io-app":
+			L.noIoApp = true
 			i++
 		case a == "--best-effort":
 			L.bestEffort = true

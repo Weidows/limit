@@ -492,15 +492,21 @@ type iopsRow struct {
 // freezer 缓存 Job 内进程句柄, 冻结/恢复只做 NtSuspendProcess/NtResumeProcess。
 // 旧实现对每次冻结/恢复都做一次全进程表快照 + IsProcessInJob, 100 轮/秒时开销爆炸,
 // 这也是当初不敢把采样周期调细的原因之一。
+//
+// --iops(设备层)和 --io 的应用级那层都靠它挂起整棵树, 两层共用同一个实例:
+// 各自持有自己的「要冻结」意愿, 只要有一个人在要就保持挂起, 谁都不会把别人的冻结解掉。
 type freezer struct {
 	job         syscall.Handle
 	handles     []syscall.Handle
 	lastRefresh time.Time
 	frozen      bool
+	want        map[string]bool // 哪些限速器要求冻结
+	mu          sync.Mutex
+	fails       int // NtSuspend/ResumeProcess 非 0 返回的次数(调试用)
 }
 
 func newFreezer(job syscall.Handle) *freezer {
-	f := &freezer{job: job}
+	f := &freezer{job: job, want: map[string]bool{}}
 	f.refresh()
 	return f
 }
@@ -519,31 +525,47 @@ func (f *freezer) refresh() {
 	f.lastRefresh = time.Now()
 }
 
-// set 返回 false 表示手上没有可挂起的进程句柄(目标已退出), 调用方别把它当「已冻结」记账。
-func (f *freezer) set(on bool) bool {
-	if on == f.frozen {
+// set 申报「owner 这个限速器要不要冻结」, 返回 false 表示手上没有可挂起的进程句柄
+// (目标已退出), 调用方别把它当「已冻结」记账。
+func (f *freezer) set(owner string, on bool) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if on {
+		f.want[owner] = true
+	} else {
+		delete(f.want, owner)
+	}
+	want := len(f.want) > 0
+	if want == f.frozen {
 		return true
 	}
 	if len(f.handles) == 0 || time.Since(f.lastRefresh) > iopsPidRefresh {
 		f.refresh()
 	}
 	if len(f.handles) == 0 {
-		f.frozen = on
+		f.frozen = want
 		return false
 	}
 	for _, h := range f.handles {
-		if on {
-			procNtSuspendProcess.Call(uintptr(h))
+		var st uintptr
+		if want {
+			st, _, _ = procNtSuspendProcess.Call(uintptr(h))
 		} else {
-			procNtResumeProcess.Call(uintptr(h))
+			st, _, _ = procNtResumeProcess.Call(uintptr(h))
+		}
+		if st != 0 {
+			f.fails++
 		}
 	}
-	f.frozen = on
+	f.frozen = want
 	return true
 }
 
 func (f *freezer) close() {
-	f.set(false)
+	f.mu.Lock()
+	f.want = map[string]bool{}
+	f.mu.Unlock()
+	f.set("close", false)
 	for _, h := range f.handles {
 		closeHandle(h)
 	}
@@ -693,8 +715,9 @@ func (s *iopsLimiter) avgTransfer() (float64, bool, bool) {
 }
 
 // run 在子进程存活期间持续限速; 返回的 stop 给出实测数据。
-func (s *iopsLimiter) run() func() *iopsReport {
-	s.frz = newFreezer(s.job)
+// frz 由调用方创建并与其他限速器(--io 应用级那层)共用, 这里只申报自己的冻结意愿。
+func (s *iopsLimiter) run(frz *freezer) func() *iopsReport {
+	s.frz = frz
 	s.start = time.Now()
 	go func() {
 		defer close(s.done)
@@ -713,7 +736,7 @@ func (s *iopsLimiter) run() func() *iopsReport {
 		for {
 			select {
 			case <-s.stopCh:
-				s.frz.set(false)
+				s.frz.set("iops", false)
 				return
 			default:
 			}
@@ -808,14 +831,14 @@ func (s *iopsLimiter) run() func() *iopsReport {
 				tickStart, frozenInTick = time.Now(), 0
 				continue
 			}
-			if !s.frz.set(true) {
+			if !s.frz.set("iops", true) {
 				// 目标进程已退出(或拿不到句柄): 别空转, 让出去一个采样周期
 				time.Sleep(iopsTick)
 				tickStart, frozenInTick = time.Now(), 0
 				continue
 			}
 			time.Sleep(frz)
-			s.frz.set(false)
+			s.frz.set("iops", false)
 			frozenInTick += frz
 			s.frozenTotal += frz
 		}
@@ -823,7 +846,6 @@ func (s *iopsLimiter) run() func() *iopsReport {
 	return func() *iopsReport {
 		close(s.stopCh)
 		<-s.done
-		s.frz.close()
 		el := time.Since(s.start).Seconds()
 		if el <= 0 {
 			el = 1e-9
@@ -963,10 +985,12 @@ func runWindows(L *limits, cmdArgs []string) int {
 	if L.ioMBps > 0 {
 		bw := int64(L.ioMBps * 1024 * 1024)
 		if err := setIoRateControl(job, bw, 0); err != nil {
-			eprintf("[limit] 设置 IO 限速失败: %v\n", err)
-			return 1
+			// 内核那层拿不到不致命: 应用级那层(见 io_app_windows.go)还能限, 但要如实说明
+			eprintf("[limit] 提示: Job 内核级 IO 限速不可用(%v), 只剩应用级限速\n", err)
 		}
-		eprintf("[limit] 注意: IO 限速只对无缓冲/直写精确生效; 缓冲写(robocopy/xcopy 默认)会穿透, robocopy 加 /J 可解\n")
+		if !L.noIoApp {
+			eprintf("[limit] 提示: --io 两层: 内核级(无缓冲/直写精确) + 应用级(缓冲写, 占空比挂起); 不要后者加 --no-io-app\n")
+		}
 	}
 
 	// ---- 挂起启动 -> 入 Job -> 恢复 ----
@@ -994,6 +1018,14 @@ func runWindows(L *limits, cmdArgs []string) int {
 		eprintf("[limit] 恢复子进程失败: %v\n", err)
 	}
 
+	// --iops 与 --io 应用级那层共用同一个 freezer: 只有一方要冻结就保持挂起,
+	// 谁都不会把对方的冻结解掉(两个独立 freezer 会互相打架)。
+	var frz *freezer
+	if L.ioIops > 0 || (L.ioMBps > 0 && !L.noIoApp) {
+		frz = newFreezer(job)
+		defer frz.close()
+	}
+
 	// --iops: 启动设备层「寻道频率」限制(多物理盘 + 细粒度占空比冻结)
 	var stopIops func() *iopsReport
 	var iopsLim *iopsLimiter
@@ -1009,7 +1041,15 @@ func runWindows(L *limits, cmdArgs []string) int {
 		}
 		defer procPdhCloseQuery.Call(lim.query)
 		iopsLim = lim
-		stopIops = lim.run()
+		stopIops = lim.run(frz)
+	}
+
+	// --io 应用级那层: 缓冲写的产出速率上限(内核级已在上面的 setIoRateControl 设过)
+	var stopIoApp func() *ioAppReport
+	var ioAppLim *ioAppLimiter
+	if L.ioMBps > 0 && !L.noIoApp {
+		ioAppLim = newIoAppLimiter(job, L.ioMBps)
+		stopIoApp = ioAppLim.run(frz)
 	}
 
 	// --timeout: 墙钟计时, 到点 TerminateJobObject 整棵树(子孙一起走)
@@ -1038,8 +1078,9 @@ func runWindows(L *limits, cmdArgs []string) int {
 
 	// Ctrl+C / 关窗: 先恢复挂起的子进程, 再按 killOnClose 收工 —— 不留挂起态孤儿
 	installConsoleCleanup(func() {
-		if iopsLim != nil && iopsLim.frz != nil {
-			iopsLim.frz.set(false)
+		if frz != nil {
+			frz.set("iops", false)
+			frz.set("ioapp", false)
 		}
 		if L.killOnClose {
 			terminateJobObject(job, 1)
@@ -1090,6 +1131,17 @@ func runWindows(L *limits, cmdArgs []string) int {
 		for _, r := range rep.rows {
 			eprintf("[limit]   %-12s 均值 %.0f/s  峰值 %.0f/s  (共 %.0f 事务)\n",
 				strings.ToLower(r.name), r.avg, r.max, r.ops)
+		}
+		eprintf("[limit]   冻结占空比 %.1f%% | 运行 %.1fs\n", rep.frozen*100, rep.elapsed)
+	}
+	if stopIoApp != nil {
+		rep := stopIoApp()
+		eprintf("[limit] io 目标 %.0fMB/s | 应用级实测(整棵树, 读写合计):\n", L.ioMBps)
+		eprintf("[limit]   写提交 均值 %.1fMB/s  峰值 %.1fMB/s (共 %.2f GB) —— 缓存会先吃掉突发, 这个数可能高于目标\n",
+			rep.avg/1e6, rep.max/1e6, float64(rep.total)/1e9)
+		if rep.diskOK {
+			eprintf("[limit]   设备侧 均值 %.1fMB/s(整盘口径, 同盘其他程序也算) —— 这才是磁盘实际被压到的速度\n",
+				rep.diskAvg/1e6)
 		}
 		eprintf("[limit]   冻结占空比 %.1f%% | 运行 %.1fs\n", rep.frozen*100, rep.elapsed)
 	}

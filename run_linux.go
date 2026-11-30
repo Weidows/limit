@@ -124,6 +124,10 @@ func cgBlockedOptions(L *limits) []string {
 func runLinux(L *limits, cmdArgs []string) int {
 	start := time.Now()
 
+	if L.noIoApp {
+		eprintf("[limit] 提示: --no-io-app 只在 Windows 上有意义(Linux 的 --io 由内核 io.max 执行), 已忽略\n")
+	}
+
 	var cg *cgroup
 	if need := cgControllers(L); len(need) > 0 {
 		c, err := newCgroup(need)

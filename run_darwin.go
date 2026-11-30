@@ -167,6 +167,10 @@ func (t *cpuThrottle) stop() (frozen time.Duration, cpu float64, ok bool) {
 func runDarwin(L *limits, cmdArgs []string) int {
 	start := time.Now()
 
+	if L.noIoApp {
+		eprintf("[limit] 提示: --no-io-app 只在 Windows 上有意义(macOS 没有 --io), 已忽略\n")
+	}
+
 	var unimpl []string
 	if L.memTotal != 0 {
 		unimpl = append(unimpl, "--mem-total")
