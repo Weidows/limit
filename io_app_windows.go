@@ -210,20 +210,7 @@ func (f *volumeFlusher) close() {
 	f.hs = nil
 }
 
-// ---------- 应用级这层的调参(--iops 的那套常数不适用: 缓冲写进缓存是 memcpy 级速率,
-// 目标 20MB/s 相对自然产出(GB/s 级)意味着占空比要压到 1% 左右,
-// 所以冻结预算要比 --iops 的 900ms 深得多, 否则永远压不到目标)。
-const (
-	ioAppTick     = 20 * time.Millisecond // 达标时的采样周期
-	ioAppChunkMin = 50 * time.Millisecond // 单次冻结下限
-	ioAppChunkMax = 2 * time.Second       // 单次冻结上限: 冻结/恢复之间的采样开销(~10ms)占比要小, 块必须够长
-	ioAppBudget   = 8 * time.Second       // 一轮最多连续冻结多久(占空比可达 99.9%)
-	ioAppFreeWin  = 20 * time.Millisecond // 预算用尽后让出的固定时间片
-	ioAppDebtCap  = 8.0                   // 欠账上限(目标×秒): 必须够大 —— 每轮"恢复->采样->再挂起"的空隙(~15ms)
-	//                                         里缓冲写能吐 20-30MB, 上限太小会让单次冻结被压到几百毫秒,
-	//                                         占空比压不到 1%, 目标 20 实测只能到 70MB/s
-	devSampleEvery = 1000 * time.Millisecond // 设备侧计数器(PDH)一秒刷新一次, 采样比它快没有意义
-)
+// 控制律的常数与纯函数都在 rate_control.go(与平台无关, 有单测)。
 
 // ioAppLimiter 监视整个 Job 的累计读写字节, 超目标就占空比挂起。
 type ioAppLimiter struct {
@@ -445,7 +432,7 @@ func (s *ioAppLimiter) run(frz *freezer) func() *ioAppReport {
 				s.maxRate = rate
 			}
 			// 应用侧欠账(读写合计, 含冻结期间完成的在途 IO)
-			debtApp += float64(delta) - s.target*dt
+			debtApp = debtAccrue(debtApp, float64(delta), s.target, dt)
 
 			// 设备侧欠账: 缓冲写先进缓存, 应用侧达标不等于磁盘没被打满 ——
 			// 缓存把突发吐出来时磁盘会冲到自然速度, 所以再按整盘实际写入记一笔。
@@ -466,26 +453,15 @@ func (s *ioAppLimiter) run(frz *freezer) func() *ioAppReport {
 						// 只有本程序确实在产出时才把设备侧超额算到它头上,
 						// 否则别的程序写盘会把我们的目标饿死
 						if delta > 1<<20 {
-							debtDev += dd - s.target*ddev
+							debtDev = debtAccrue(debtDev, dd, s.target, ddev)
 						}
 					}
 				}
 			}
 
-			capB := s.target * ioAppDebtCap
-			if capB < 4<<20 {
-				capB = 4 << 20 // 至少允许 4MB 突发, 否则小目标下永远在冻结
-			}
-			if debtApp < 0 {
-				debtApp = 0
-			} else if debtApp > capB {
-				debtApp = capB
-			}
-			if debtDev < 0 {
-				debtDev = 0
-			} else if debtDev > capB {
-				debtDev = capB
-			}
+			capB := debtCapBytes(s.target)
+			debtApp = debtClamp(debtApp, capB)
+			debtDev = debtClamp(debtDev, capB)
 			debt := debtApp
 			if debtDev > debt {
 				debt = debtDev
@@ -500,7 +476,7 @@ func (s *ioAppLimiter) run(frz *freezer) func() *ioAppReport {
 					100*s.frozenTotal.Seconds()/time.Since(s.start).Seconds(),
 					len(s.frz.handles), s.frz.fails, time.Since(s.start).Round(time.Second))
 			}
-			if debt/s.target < 0.003 {
+			if rateIdle(debt, s.target) {
 				budgetHits = 0
 				// 达标: 补满本次采样周期, 让目标全速跑
 				if r := ioAppTick - time.Since(tickStart); r > 0 {
@@ -512,16 +488,7 @@ func (s *ioAppLimiter) run(frz *freezer) func() *ioAppReport {
 			}
 			dbg()
 			// 还债: 按 欠账/目标 冻结, 分块, 冻完立刻复采样
-			frz := time.Duration(debt / s.target * float64(time.Second))
-			if frz < ioAppChunkMin {
-				frz = ioAppChunkMin
-			}
-			if frz > ioAppChunkMax {
-				frz = ioAppChunkMax
-			}
-			if left := ioAppBudget - frozenInTick; frz > left {
-				frz = left
-			}
+			frz := clampFreeze(freezeFor(debt, s.target), ioAppBudget-frozenInTick)
 			if frz <= 0 {
 				// 本轮冻结预算用尽: 让出固定时间片(不然目标会被一直冻着), 然后重开一轮
 				if budgetHits++; budgetHits >= 3 {
@@ -546,14 +513,15 @@ func (s *ioAppLimiter) run(frz *freezer) func() *ioAppReport {
 		close(s.stopCh)
 		<-s.done
 		s.sampler.close()
-		el := time.Since(s.start).Seconds()
+		elapsed := time.Since(s.start)
+		el := elapsed.Seconds()
 		if el <= 0 {
 			el = 1e-9
 		}
 		rep := &ioAppReport{
 			elapsed: el,
 			frozen:  s.frozenTotal.Seconds() / el,
-			avg:     float64(s.total) / el,
+			avg:     meanRate(s.total, elapsed),
 			max:     s.maxRate,
 			total:   s.total,
 		}
