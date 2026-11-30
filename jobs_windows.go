@@ -989,7 +989,7 @@ func runWindows(L *limits, cmdArgs []string) int {
 			eprintf("[limit] 提示: Job 内核级 IO 限速不可用(%v), 只剩应用级限速\n", err)
 		}
 		if !L.noIoApp {
-			eprintf("[limit] 提示: --io 两层: 内核级(无缓冲/直写精确) + 应用级(缓冲写, 占空比挂起); 不要后者加 --no-io-app\n")
+			eprintf("[limit] 提示: --io 三层: 内核级(直写精确) + 应用级(缓冲写, 占空比挂起) + 主动刷盘(需管理员); 只要内核层加 --no-io-app\n")
 		}
 	}
 
@@ -1048,7 +1048,7 @@ func runWindows(L *limits, cmdArgs []string) int {
 	var stopIoApp func() *ioAppReport
 	var ioAppLim *ioAppLimiter
 	if L.ioMBps > 0 && !L.noIoApp {
-		ioAppLim = newIoAppLimiter(job, L.ioMBps)
+		ioAppLim = newIoAppLimiter(job, L.ioMBps, L.ioDrives)
 		stopIoApp = ioAppLim.run(frz)
 	}
 
@@ -1140,8 +1140,8 @@ func runWindows(L *limits, cmdArgs []string) int {
 		eprintf("[limit]   写提交 均值 %.1fMB/s  峰值 %.1fMB/s (共 %.2f GB) —— 缓存会先吃掉突发, 这个数可能高于目标\n",
 			rep.avg/1e6, rep.max/1e6, float64(rep.total)/1e9)
 		if rep.diskOK {
-			eprintf("[limit]   设备侧 均值 %.1fMB/s(整盘口径, 同盘其他程序也算) —— 这才是磁盘实际被压到的速度\n",
-				rep.diskAvg/1e6)
+			eprintf("[limit]   设备侧 均值 %.1fMB/s 峰值 %.1fMB/s(整盘口径, 同盘其他程序也算) —— 这才是磁盘实际被压到的速度\n",
+				rep.diskAvg/1e6, rep.diskMax/1e6)
 		}
 		eprintf("[limit]   冻结占空比 %.1f%% | 运行 %.1fs\n", rep.frozen*100, rep.elapsed)
 	}

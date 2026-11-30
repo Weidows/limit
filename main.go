@@ -267,12 +267,11 @@ optLoop:
 				return 2
 			}
 			L.ioMBps = v
-			// 能按设备限速的后端(Linux)允许跟一串设备名; 其他后端这串不会被吃掉
-			if ioAcceptsDevices {
-				if drives, n := parseDriveList(args[i+2:]); n > 0 {
-					L.ioDrives = append(L.ioDrives, drives...)
-					i += n
-				}
+			// 后面可以跟一串设备名: Linux 用来点名要限的块设备, Windows 用来点名要主动刷盘的卷。
+			// 不是设备名的 token 不会被吃掉(命令名一般不是单个字母/块设备名)。
+			if drives, n := parseDriveList(args[i+2:]); n > 0 {
+				L.ioDrives = append(L.ioDrives, drives...)
+				i += n
 			}
 			i += 2
 		case a == "--iops" && i+1 < len(args):

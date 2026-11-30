@@ -31,8 +31,9 @@ func platformDriveToken(tok string) (string, bool) {
 func usagePlatform(me string) {
 	eprintf("\nWindows 后端说明:\n")
 	eprintf("  --mem/--mem-total 是 commit 口径硬顶(撞顶时分配失败, 错误码 1455)\n")
-	eprintf("  --io 只对无缓冲/直写/写穿透 IO 精确生效; 缓冲写程序(robocopy/xcopy 默认、7z)\n")
-	eprintf("       的数据写会穿透(WriteFile 只进系统缓存), robocopy 加 /J 走无缓冲即可精确生效\n")
+	eprintf("  --io 三层: 内核级(直写精确) + 应用级(缓冲写, 占空比挂起) + 主动刷盘(卷 FlushFileBuffers)\n")
+	eprintf("       主动刷盘要管理员(打开卷句柄); 没有就退化为前两层, 磁盘仍会被缓存刷写冲一下\n")
+	eprintf("       可跟盘符只刷指定卷: --io 66 E:  (不给 = 所有固定卷)\n")
 	eprintf("  --iops 不给盘符 = 所有固定卷; 也可 --iops 200 D: E: 只盯这两盘\n")
 	eprintf("       计数器是整盘口径(同盘其他程序也计入); 任一被盯的盘超目标就冻结整棵树\n")
 	eprintf("       靠占空比挂起/恢复实现, 极小概率让目标卡在内核等待(实测出现过);\n")

@@ -27,6 +27,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 	"unsafe"
@@ -85,9 +86,9 @@ func (p *diskWriteProbe) total() (uint64, bool) {
 	var sum uint64
 	items := unsafe.Slice((*pdhRawCounterItem)(unsafe.Pointer(&buf[0])), int(count))
 	for i := range items {
-		if items[i].Raw.CStatus != 0 {
-			continue
-		}
+		// 注意: 不要按 Raw.CStatus 过滤 —— 频率计数器在"数据还没刷新"时会返回
+		// PDH_CSTATUS_INVALID_DATA, 但 FirstValue 里的累积值依然有效;
+		// 过滤掉就变成绝大多数采样点读不到数(实测设备侧反馈因此整层失效)。
 		if strings.EqualFold(strings.TrimSpace(utf16PtrToString(items[i].Name)), "_total") {
 			continue
 		}
@@ -105,7 +106,111 @@ func (p *diskWriteProbe) close() {
 	}
 }
 
-// 应用级这层的调参(--iops 的那套常数不适用: 缓冲写进缓存是 memcpy 级速率,
+// ---------- 主动刷盘: 把缓存里的脏页摊平到时间线上 ----------
+//
+// 只压住应用产出还不够: Windows 的文件缓存会把脏页攒到 GB 级(内存越大攒得越多),
+// 然后由 lazy writer 一次性刷出去 —— 平均被压住了, 瞬间仍会冲到 200MB/s(Task Manager 看到的
+// 就是这一下)。用户态没法逐字节平滑刷写, 但可以主动催: 对卷句柄调 FlushFileBuffers
+// (MSDN: 传卷句柄即刷该卷所有打开文件), 每 200ms 一次, 让脏页只攒 200ms 的量。
+//
+// 打开卷句柄写权限需要管理员(C:\Windows\System32\sudo / 提权终端), 拿不到就只做应用侧限速并提示。
+
+var (
+	procCreateFileW      = kernel32.NewProc("CreateFileW")
+	procFlushFileBuffers = kernel32.NewProc("FlushFileBuffers")
+	procGetLogicalDrives = kernel32.NewProc("GetLogicalDrives")
+	procGetDriveTypeW    = kernel32.NewProc("GetDriveTypeW")
+)
+
+const (
+	genericWrite   = 0x40000000
+	fileShareRead  = 0x00000001
+	fileShareWrite = 0x00000002
+	openExisting   = 3
+	driveFixed     = 3
+)
+
+type volumeFlusher struct {
+	hs    []syscall.Handle
+	names []string
+}
+
+func newVolumeFlusher(letters []string) *volumeFlusher {
+	if len(letters) == 0 {
+		letters = fixedVolumes()
+	}
+	f := &volumeFlusher{}
+	for _, l := range letters {
+		l = strings.TrimRight(strings.TrimSpace(l), ":")
+		if len(l) != 1 {
+			continue
+		}
+		path := `\\.\` + strings.ToUpper(l) + ":"
+		p16, err := syscall.UTF16PtrFromString(path)
+		if err != nil {
+			continue
+		}
+		h, _, _ := procCreateFileW.Call(
+			uintptr(unsafe.Pointer(p16)),
+			uintptr(genericWrite), // 0x40000000
+			uintptr(fileShareRead|fileShareWrite),
+			0, uintptr(openExisting), 0, 0)
+		if h == 0 || h == uintptr(syscall.InvalidHandle) {
+			continue
+		}
+		f.hs = append(f.hs, syscall.Handle(h))
+		f.names = append(f.names, strings.ToUpper(l)+":")
+	}
+	if len(f.hs) == 0 {
+		return nil
+	}
+	return f
+}
+
+// fixedVolumes 返回所有固定卷盘符(不含光驱/可移动盘)。
+func fixedVolumes() []string {
+	var out []string
+	mask, _, _ := procGetLogicalDrives.Call()
+	for i := 0; i < 26; i++ {
+		if mask&(1<<uint(i)) == 0 {
+			continue
+		}
+		root := string(rune('A'+i)) + `:\`
+		p16, err := syscall.UTF16PtrFromString(root)
+		if err != nil {
+			continue
+		}
+		if t, _, _ := procGetDriveTypeW.Call(uintptr(unsafe.Pointer(p16))); t == driveFixed {
+			out = append(out, string(rune('A'+i)))
+		}
+	}
+	return out
+}
+
+func (f *volumeFlusher) flush() bool {
+	if f == nil {
+		return false
+	}
+	ok := true
+	for _, h := range f.hs {
+		if r, _, _ := procFlushFileBuffers.Call(uintptr(h)); r == 0 {
+			ok = false
+		}
+	}
+	return ok
+}
+
+func (f *volumeFlusher) close() {
+	if f == nil {
+		return
+	}
+	for _, h := range f.hs {
+		closeHandle(h)
+	}
+	f.hs = nil
+}
+
+// ---------- 应用级这层的调参(--iops 的那套常数不适用: 缓冲写进缓存是 memcpy 级速率,
 // 目标 20MB/s 相对自然产出(GB/s 级)意味着占空比要压到 1% 左右,
 // 所以冻结预算要比 --iops 的 900ms 深得多, 否则永远压不到目标)。
 const (
@@ -114,18 +219,29 @@ const (
 	ioAppChunkMax = 2 * time.Second       // 单次冻结上限: 冻结/恢复之间的采样开销(~10ms)占比要小, 块必须够长
 	ioAppBudget   = 8 * time.Second       // 一轮最多连续冻结多久(占空比可达 99.9%)
 	ioAppFreeWin  = 20 * time.Millisecond // 预算用尽后让出的固定时间片
-	ioAppDebtCap  = 4.0                   // 欠账上限(目标×秒): 也等于单次允许的突发量上限
+	ioAppDebtCap  = 8.0                   // 欠账上限(目标×秒): 必须够大 —— 每轮"恢复->采样->再挂起"的空隙(~15ms)
+	//                                         里缓冲写能吐 20-30MB, 上限太小会让单次冻结被压到几百毫秒,
+	//                                         占空比压不到 1%, 目标 20 实测只能到 70MB/s
+	devSampleEvery = 1000 * time.Millisecond // 设备侧计数器(PDH)一秒刷新一次, 采样比它快没有意义
 )
 
 // ioAppLimiter 监视整个 Job 的累计读写字节, 超目标就占空比挂起。
 type ioAppLimiter struct {
-	job     syscall.Handle
-	target  float64 // 字节/秒(读写合计, 与 --io 语义一致)
-	frz     *freezer
-	sampler *ioTreeSampler
-	disk    *diskWriteProbe
-	disk0   uint64
-	disk0OK bool
+	job      syscall.Handle
+	target   float64 // 字节/秒(读写合计, 与 --io 语义一致)
+	frz      *freezer
+	sampler  *ioTreeSampler
+	disk     *diskWriteProbe
+	disk0    uint64
+	disk0OK  bool
+	devPrev  uint64
+	devPrevT time.Time
+	devTotal uint64
+	devMax   float64
+	flusher  *volumeFlusher
+	produced uint64   // 上次刷盘以来产出的字节(原子)
+	flushN   uint64   // 成功刷盘次数(原子)
+	drives   []string // 用户点名的盘(空 = 所有固定卷)
 
 	start       time.Time
 	prevBytes   uint64
@@ -147,6 +263,7 @@ type ioAppReport struct {
 	max     float64
 	total   uint64
 	diskAvg float64 // 设备侧整盘口径实测写入(整盘其他程序也算)
+	diskMax float64
 	diskOK  bool
 }
 
@@ -229,12 +346,13 @@ func (s *ioTreeSampler) close() {
 	}
 }
 
-func newIoAppLimiter(job syscall.Handle, targetMBps float64) *ioAppLimiter {
+func newIoAppLimiter(job syscall.Handle, targetMBps float64, drives []string) *ioAppLimiter {
 	return &ioAppLimiter{
 		job:    job,
 		target: targetMBps * 1024 * 1024,
 		stopCh: make(chan struct{}),
 		done:   make(chan struct{}),
+		drives: drives,
 	}
 }
 
@@ -245,20 +363,58 @@ func (s *ioAppLimiter) run(frz *freezer) func() *ioAppReport {
 	s.sampler = newIoTreeSampler(s.job)
 	s.disk = newDiskWriteProbe()
 	if s.disk != nil {
-		s.disk0, s.disk0OK = s.disk.total()
+		if v, ok := s.disk.total(); ok {
+			s.disk0, s.disk0OK = v, true
+			s.devPrev, s.devPrevT = v, time.Now()
+		}
+	}
+	// 主动刷盘: 让脏页攒不住, 磁盘才不会被缓存一次性刷满。
+	// 打不开卷句柄(非管理员)就退化为纯应用侧限速, 并如实提示。
+	s.flusher = newVolumeFlusher(s.drives)
+	if s.flusher == nil {
+		eprintf("[limit] 提示: 无法打开卷句柄(需要管理员权限), 只压应用产出; 磁盘仍可能被缓存刷写冲一下(平均值仍受限)\n")
+	} else {
+		// 不能只靠固定 ticker: 单次 FlushFileBuffers 可能要几百毫秒(等盘写完),
+		// ticker 会积压、脏页又攒起来。改成"有产出就催, 没产出就歇 50ms",
+		// 让刷盘节奏自然跟着磁盘速度走 —— 脏页始终只有几十毫秒的量。
+		go func() {
+			var fails int
+			for {
+				select {
+				case <-s.stopCh:
+					return
+				default:
+				}
+				if atomic.LoadUint64(&s.produced) == 0 {
+					time.Sleep(50 * time.Millisecond)
+					continue
+				}
+				atomic.StoreUint64(&s.produced, 0)
+				if !s.flusher.flush() {
+					if fails++; fails == 3 {
+						eprintf("[limit] 提示: 主动刷盘调用失败(卷句柄权限不足?), 磁盘峰值仍可能有缓存突发\n")
+					}
+					time.Sleep(200 * time.Millisecond)
+					continue
+				}
+				atomic.AddUint64(&s.flushN, 1)
+			}
+		}()
 	}
 	s.start = time.Now()
 	go func() {
 		defer close(s.done)
 		prev, ok := s.sampler.total()
 		if !ok {
+			// 读不到计数 = 这层根本没在工作, 必须喊出来(不静默放行)
+			eprintf("[limit] 警告: 读不到目标进程的 IO 计数, --io 应用级限速未生效(只剩内核层, 缓冲写仍会穿透)\n")
 			return
 		}
 		s.prevBytes = prev
 		prevT := time.Now()
 		tickStart := prevT
 		var frozenInTick time.Duration
-		var debt float64 // 欠账(字节)
+		var debtApp, debtDev float64 // 欠账(字节): 应用侧 / 设备侧
 		budgetHits := 0
 		debug := os.Getenv("LIMIT_IO_DEBUG") != ""
 		lastDebug := time.Now()
@@ -283,16 +439,66 @@ func (s *ioAppLimiter) run(frz *freezer) func() *ioAppReport {
 			}
 			prev = cur
 			s.total += delta
+			atomic.AddUint64(&s.produced, delta)
 			rate := float64(delta) / dt
 			if rate > s.maxRate {
 				s.maxRate = rate
 			}
-			// 全量记账(含冻结期间完成的在途 IO), 与 --iops 同一套控制律
-			debt += float64(delta) - s.target*dt
-			if debt < 0 {
-				debt = 0
-			} else if capB := s.target * ioAppDebtCap; debt > capB {
-				debt = capB
+			// 应用侧欠账(读写合计, 含冻结期间完成的在途 IO)
+			debtApp += float64(delta) - s.target*dt
+
+			// 设备侧欠账: 缓冲写先进缓存, 应用侧达标不等于磁盘没被打满 ——
+			// 缓存把突发吐出来时磁盘会冲到自然速度, 所以再按整盘实际写入记一笔。
+			// PDH 的 PhysicalDisk 对象一秒才刷新一次, 所以设备侧按 ~1s 采样, 不是每个 20ms tick。
+			devRate := 0.0
+			if s.disk != nil && now.Sub(s.devPrevT) >= devSampleEvery {
+				if devCur, ok2 := s.disk.total(); ok2 && devCur >= s.devPrev {
+					dd := float64(devCur - s.devPrev)
+					ddev := now.Sub(s.devPrevT).Seconds()
+					s.devPrev = devCur
+					s.devPrevT = now
+					if ddev > 0.001 {
+						devRate = dd / ddev
+						s.devTotal += uint64(dd)
+						if devRate > s.devMax {
+							s.devMax = devRate
+						}
+						// 只有本程序确实在产出时才把设备侧超额算到它头上,
+						// 否则别的程序写盘会把我们的目标饿死
+						if delta > 1<<20 {
+							debtDev += dd - s.target*ddev
+						}
+					}
+				}
+			}
+
+			capB := s.target * ioAppDebtCap
+			if capB < 4<<20 {
+				capB = 4 << 20 // 至少允许 4MB 突发, 否则小目标下永远在冻结
+			}
+			if debtApp < 0 {
+				debtApp = 0
+			} else if debtApp > capB {
+				debtApp = capB
+			}
+			if debtDev < 0 {
+				debtDev = 0
+			} else if debtDev > capB {
+				debtDev = capB
+			}
+			debt := debtApp
+			if debtDev > debt {
+				debt = debtDev
+			}
+			dbg := func() {
+				if !debug || time.Since(lastDebug) < time.Second {
+					return
+				}
+				lastDebug = time.Now()
+				eprintf("[io-debug] app=%.1fMB/s dev=%.1fMB/s debt=%.0fMB(应用 %.0f 设备 %.0f) frozen=%.0f%% handles=%d fails=%d t=%s\n",
+					rate/1e6, devRate/1e6, debt/1e6, debtApp/1e6, debtDev/1e6,
+					100*s.frozenTotal.Seconds()/time.Since(s.start).Seconds(),
+					len(s.frz.handles), s.frz.fails, time.Since(s.start).Round(time.Second))
 			}
 			if debt/s.target < 0.003 {
 				budgetHits = 0
@@ -301,28 +507,10 @@ func (s *ioAppLimiter) run(frz *freezer) func() *ioAppReport {
 					time.Sleep(r)
 				}
 				tickStart, frozenInTick = time.Now(), 0
-				if debug && time.Since(lastDebug) > time.Second {
-					lastDebug = time.Now()
-					var sb strings.Builder
-					for pid, p := range s.sampler.procs {
-						fmt.Fprintf(&sb, " %d=%.1fMB", pid, float64(p.total)/1e6)
-					}
-					eprintf("[io-debug] rate=%.1fMB/s debt=%.0fMB frozen=%.0f%% handles=%d fails=%d procs:%s\n",
-						rate/1e6, debt/1e6, 100*s.frozenTotal.Seconds()/time.Since(s.start).Seconds(),
-						len(s.frz.handles), s.frz.fails, sb.String())
-				}
+				dbg()
 				continue
 			}
-			if debug && time.Since(lastDebug) > time.Second {
-				lastDebug = time.Now()
-				var sb strings.Builder
-				for pid, p := range s.sampler.procs {
-					fmt.Fprintf(&sb, " %d=%.1fMB", pid, float64(p.total)/1e6)
-				}
-				eprintf("[io-debug] rate=%.1fMB/s debt=%.0fMB frozen=%.0f%% handles=%d fails=%d procs:%s\n",
-					rate/1e6, debt/1e6, 100*s.frozenTotal.Seconds()/time.Since(s.start).Seconds(),
-					len(s.frz.handles), s.frz.fails, sb.String())
-			}
+			dbg()
 			// 还债: 按 欠账/目标 冻结, 分块, 冻完立刻复采样
 			frz := time.Duration(debt / s.target * float64(time.Second))
 			if frz < ioAppChunkMin {
@@ -374,8 +562,12 @@ func (s *ioAppLimiter) run(frz *freezer) func() *ioAppReport {
 				rep.diskAvg = float64(end-s.disk0) / el
 				rep.diskOK = true
 			}
+			if s.devMax > rep.diskMax {
+				rep.diskMax = s.devMax
+			}
 			s.disk.close()
 		}
+		s.flusher.close()
 		return rep
 	}
 }
