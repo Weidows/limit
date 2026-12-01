@@ -77,7 +77,7 @@ func newDiskWriteProbe(drives []string) *diskWriteProbe {
 		procPdhCloseQuery.Call(q)
 		return nil
 	}
-	// 读计数器: 目标是"读写合计", 只采写会让报告里的应用侧(读+写)和设备侧(只写)
+	// 读计数器: --io 按「读、写各自」限, 只采写就没法分别记账, 报告里两个方向也对不上
 	// 永远是两个不同口径 —— 实测应用侧 41.7MB/s、设备侧 21.9MB/s 并排出现, 看着像矛盾。
 	p16r, err := syscall.UTF16PtrFromString(`\PhysicalDisk(*)\Disk Read Bytes/sec`)
 	if err != nil {
@@ -139,20 +139,20 @@ func (p *diskWriteProbe) sumCounter(h uintptr) (uint64, bool) {
 	return sum, true
 }
 
-// totals 返回目标盘上的 (读写合计, 只写) 累计字节数与是否读到数。
+// totals 返回目标盘上的 (读写合计, 只读, 只写) 累计字节数与是否读到数。
 //
-// 两个计数器共用同一个 query, 所以只 collect 一次: PDH 每次 collect 会把该 query
-// 下所有计数器的原始值一起刷新, 分两次 collect 会让两个量落在不同采样时刻上。
-func (p *diskWriteProbe) totals() (rw, wr uint64, ok bool) {
+// 三个量共用同一个 query, 所以只 collect 一次: PDH 每次 collect 会把该 query
+// 下所有计数器的原始值一起刷新, 分两次 collect 会让几个量落在不同采样时刻上。
+func (p *diskWriteProbe) totals() (rw, rd, wr uint64, ok bool) {
 	if r, _, _ := procPdhCollectQuery.Call(p.query); r != 0 {
-		return 0, 0, false
+		return 0, 0, 0, false
 	}
 	w, okW := p.sumCounter(p.count)
 	r, okR := p.sumCounter(p.countR)
 	if !okW && !okR {
-		return 0, 0, false
+		return 0, 0, 0, false
 	}
-	return w + r, w, true
+	return w + r, r, w, true
 }
 
 func (p *diskWriteProbe) close() {
@@ -330,18 +330,23 @@ func (f *volumeFlusher) close() {
 // ioAppLimiter 监视整个 Job 的累计读写字节, 超目标就占空比挂起。
 type ioAppLimiter struct {
 	job          syscall.Handle
-	target       float64 // 字节/秒(读写合计, 与 --io 语义一致)
+	target       float64 // 字节/秒, 读、写各自的配额(与 --io 语义一致)
 	frz          *freezer
 	sampler      *ioTreeSampler
 	disk         *diskWriteProbe
 	disk0        uint64
+	disk0R       uint64 // 起始: 只读累计
+	disk0W       uint64 // 起始: 只写累计
 	disk0OK      bool
-	devPrev      uint64
+	devPrev      uint64 // 设备侧读写合计累计值(仅用于报告)
+	devPrevR     uint64 // 设备侧只读累计值
+	devPrevW     uint64 // 设备侧只写累计值
 	devPrevT     time.Time
 	lastProdT    time.Time // 最近一次看到产出的时刻(判"设备侧超额算不算我的")
 	devTotal     uint64
 	devMax       float64
 	wrote        uint64 // 只写累计字节(应用侧)
+	read         uint64 // 只读累计字节(应用侧)
 	maxWriteRate float64
 	devRateBits  uint64 // 最近一次设备侧速率(float64 位), 供刷盘层门控
 	flusher      *volumeFlusher
@@ -364,15 +369,19 @@ type ioAppLimiter struct {
 
 // ioAppReport 结束时的实测数据。
 type ioAppReport struct {
+	avgRead  float64 // 只读速率(应用侧)
 	avgWrite float64 // 只写速率(应用侧)
 	maxWrite float64
 	wrote    uint64
+	read     uint64
 	elapsed  float64
 	frozen   float64
-	avg      float64
+	avg      float64 // 读写合计
 	max      float64
 	total    uint64
-	diskAvg  float64 // 设备侧整盘口径实测写入(整盘其他程序也算)
+	diskAvg  float64 // 设备侧整盘口径实测(读写合计)
+	diskAvgR float64 // 设备侧只读
+	diskAvgW float64 // 设备侧只写
 	diskMax  float64
 	diskOK   bool
 }
@@ -388,15 +397,17 @@ const processQueryLimited = 0x1000 // PROCESS_QUERY_LIMITED_INFORMATION
 
 type ioProc struct {
 	h     syscall.Handle
-	total uint64 // 读+写合计
+	total uint64 // 读+写合计(仅用于报告)
+	read  uint64 // 只读
 	wrote uint64 // 只写
 }
 
 type ioTreeSampler struct {
 	job         syscall.Handle
 	procs       map[uint32]*ioProc
-	retired     uint64
-	retiredW    uint64
+	retired     uint64 // 已退出进程的读写合计
+	retiredR    uint64 // 已退出进程的只读
+	retiredW    uint64 // 已退出进程的只写
 	lastRefresh time.Time
 }
 
@@ -427,9 +438,11 @@ func (s *ioTreeSampler) refresh() {
 		var c ioCounters
 		if getProcessIoCounters(p.h, &c) == nil {
 			p.total = c.ReadTransferCount + c.WriteTransferCount
+			p.read = c.ReadTransferCount
 			p.wrote = c.WriteTransferCount
 		}
 		s.retired += p.total
+		s.retiredR += p.read
 		s.retiredW += p.wrote
 		closeHandle(p.h)
 		delete(s.procs, pid)
@@ -437,25 +450,27 @@ func (s *ioTreeSampler) refresh() {
 	s.lastRefresh = time.Now()
 }
 
-// totals 返回整棵树累计的 (读写合计, 只写) 字节数(单调不减)。
+// totals 返回整棵树累计的 (读写合计, 只读, 只写) 字节数(单调不减)。
 //
-// 两个口径都要: 目标是"磁盘 IO 速率(读写合计)", 但跨盘拷贝时读和写各占一半额度,
-// 只报合计会让人以为"目标 40 却只写到 20"是 bug。所以报告里读写分开打。
-func (s *ioTreeSampler) totals() (rw, wr uint64, ok bool) {
+// 三个口径都要: 限制按「读、写各自」算(debtWorst 取欠得多的那条),
+// 但报告里合计数也有用 —— 它等于"这条树一共搬了多少字节"。
+func (s *ioTreeSampler) totals() (rw, rd, wr uint64, ok bool) {
 	if time.Since(s.lastRefresh) > iopsPidRefresh {
 		s.refresh()
 	}
-	rw, wr = s.retired, s.retiredW
+	rw, rd, wr = s.retired, s.retiredR, s.retiredW
 	for _, p := range s.procs {
 		var c ioCounters
 		if getProcessIoCounters(p.h, &c) == nil {
 			p.total = c.ReadTransferCount + c.WriteTransferCount
+			p.read = c.ReadTransferCount
 			p.wrote = c.WriteTransferCount
 		}
 		rw += p.total
+		rd += p.read
 		wr += p.wrote
 	}
-	return rw, wr, len(s.procs) > 0 || s.retired > 0
+	return rw, rd, wr, len(s.procs) > 0 || s.retired > 0
 }
 
 func (s *ioTreeSampler) close() {
@@ -482,9 +497,11 @@ func (s *ioAppLimiter) run(frz *freezer) func() *ioAppReport {
 	s.sampler = newIoTreeSampler(s.job)
 	s.disk = newDiskWriteProbe(s.drives)
 	if s.disk != nil {
-		if v, _, ok := s.disk.totals(); ok {
+		if v, r, w, ok := s.disk.totals(); ok {
 			s.disk0, s.disk0OK = v, true
-			s.devPrev, s.devPrevT = v, time.Now()
+			s.disk0R, s.disk0W = r, w
+			s.devPrev, s.devPrevR, s.devPrevW = v, r, w
+			s.devPrevT = time.Now()
 		}
 	}
 	// 主动刷盘: 让脏页攒不住, 磁盘才不会被缓存一次性刷满。
@@ -555,7 +572,7 @@ func (s *ioAppLimiter) run(frz *freezer) func() *ioAppReport {
 	s.start = time.Now()
 	go func() {
 		defer close(s.done)
-		prev, prevW, ok := s.sampler.totals()
+		prev, prevR, prevW, ok := s.sampler.totals()
 		if !ok {
 			// 读不到计数 = 这层根本没在工作, 必须喊出来(不静默放行)
 			eprintf("[limit] 警告: 读不到目标进程的 IO 计数, --io 应用级限速未生效(只剩内核层, 缓冲写仍会穿透)\n")
@@ -565,7 +582,10 @@ func (s *ioAppLimiter) run(frz *freezer) func() *ioAppReport {
 		prevT := time.Now()
 		tickStart := prevT
 		var frozenInTick time.Duration
-		var debtApp, debtDev float64 // 欠账(字节): 应用侧 / 设备侧
+		// 欠账按方向分开记: --io 的语义是「读、写各自不超过目标」。
+		// 两条通道各自欠账, 冻结时取欠得多的那条(debtWorst)。
+		var debtAppR, debtAppW float64 // 应用侧(整棵树字节数)
+		var debtDevR, debtDevW float64 // 设备侧(PDH 整盘)
 		budgetHits := 0
 		debug := os.Getenv("LIMIT_IO_DEBUG") != ""
 		lastDebug := time.Now()
@@ -576,7 +596,7 @@ func (s *ioAppLimiter) run(frz *freezer) func() *ioAppReport {
 				return
 			default:
 			}
-			cur, curW, ok := s.sampler.totals()
+			cur, curR, curW, ok := s.sampler.totals()
 			now := time.Now()
 			dt := now.Sub(prevT).Seconds()
 			if !ok || dt < 0.001 {
@@ -584,15 +604,19 @@ func (s *ioAppLimiter) run(frz *freezer) func() *ioAppReport {
 				continue
 			}
 			prevT = now
-			var delta, deltaW uint64
+			var delta, deltaR, deltaW uint64
 			if cur >= prev {
 				delta = cur - prev
+			}
+			if curR >= prevR {
+				deltaR = curR - prevR
 			}
 			if curW >= prevW {
 				deltaW = curW - prevW
 			}
-			prev, prevW = cur, curW
+			prev, prevR, prevW = cur, curR, curW
 			s.total += delta
+			s.read += deltaR
 			s.wrote += deltaW
 			atomic.AddUint64(&s.produced, delta)
 			if delta > 1<<16 {
@@ -605,26 +629,35 @@ func (s *ioAppLimiter) run(frz *freezer) func() *ioAppReport {
 			if wr := float64(deltaW) / dt; wr > s.maxWriteRate {
 				s.maxWriteRate = wr
 			}
-			// 应用侧欠账(读写合计, 含冻结期间完成的在途 IO)
-			debtApp = debtAccrue(debtApp, float64(delta), s.target, dt)
+			// 应用侧欠账: 读、写各记一笔(含冻结期间完成的在途 IO)
+			debtAppR = debtAccrue(debtAppR, float64(deltaR), s.target, dt)
+			debtAppW = debtAccrue(debtAppW, float64(deltaW), s.target, dt)
 
 			// 设备侧欠账: 缓冲写先进缓存, 应用侧达标不等于磁盘没被打满 ——
 			// 缓存把突发吐出来时磁盘会冲到自然速度, 所以再按整盘实际读写记一笔。
 			// PDH 的 PhysicalDisk 对象一秒才刷新一次, 所以设备侧按 ~1s 采样, 不是每个 20ms tick。
-			devRate := 0.0
+			devRateR, devRateW := 0.0, 0.0
 			if s.disk != nil && now.Sub(s.devPrevT) >= devSampleEvery {
-				if devCur, _, ok2 := s.disk.totals(); ok2 && devCur >= s.devPrev {
-					dd := float64(devCur - s.devPrev)
+				if devCur, devR, devW, ok2 := s.disk.totals(); ok2 {
+					ddR, ddW := uint64(0), uint64(0)
+					if devR >= s.devPrevR {
+						ddR = devR - s.devPrevR
+					}
+					if devW >= s.devPrevW {
+						ddW = devW - s.devPrevW
+					}
 					ddev := now.Sub(s.devPrevT).Seconds()
-					s.devPrev = devCur
+					s.devPrev, s.devPrevR, s.devPrevW = devCur, devR, devW
 					s.devPrevT = now
 					if ddev > 0.001 {
-						devRate = dd / ddev
-						// 供刷盘层门控用(它要知道磁盘现在是不是已经满负荷)
-						atomic.StoreUint64(&s.devRateBits, math.Float64bits(devRate))
-						s.devTotal += uint64(dd)
-						if devRate > s.devMax {
-							s.devMax = devRate
+						devRateR = float64(ddR) / ddev
+						devRateW = float64(ddW) / ddev
+						// 供刷盘层门控用(它要知道磁盘现在是不是已经满负荷)。
+						// 这里仍取读写合计: 刷盘看的是"磁盘忙不忙", 不是"哪个方向超了"。
+						atomic.StoreUint64(&s.devRateBits, math.Float64bits(devRateR+devRateW))
+						s.devTotal += ddR + ddW
+						if m := devRateR + devRateW; m > s.devMax {
+							s.devMax = m
 						}
 						// 只有本程序最近确实在产出时才把设备侧超额算到它头上,
 						// 否则别的程序写盘会把我们的目标饿死。
@@ -632,21 +665,48 @@ func (s *ioAppLimiter) run(frz *freezer) func() *ioAppReport {
 						// 注意不能用"本 tick 的 delta": 设备侧 1s 才采样一次, 采样点常常
 						// 落在冻结窗口里(delta=0), 于是 173MB/s 的缓存刷写全被无视 ——
 						// 实测就是这样漏掉的。改成看"最近 2 个设备采样周期内有没有产出"。
+						//
+						// 还要再加一道: 应用侧该方向自己已经低于目标时, 设备侧超出的部分
+						// **不是我们的产出**(是之前攒下的脏页在回写, 或同盘别的程序)。
+						// 不设这道, 就会出现死循环: 应用被冻到 6MB/s、设备侧却因脏页回写
+						// 显示 74MB/s → 判成欠账 → 继续冻 → 应用更产不出。实测就是这样
+						// 把 6GB 拷贝压到目标的一半(20 而目标 40)。
+						appRateR := float64(deltaR) / dt
+						appRateW := float64(deltaW) / dt
 						if time.Since(s.lastProdT) < 2*devSampleEvery {
-							debtDev = debtAccrue(debtDev, dd, s.target, ddev)
+							// 应用侧自己已经低于目标 → 设备侧多出来的不是我们的账(是脏页回写
+							// 或同盘别的程序)。这时仍然调用 debtAccrue 但只传 0 增量:
+							// 让 `- target*ddev` 那部分**把债还掉**。
+							//
+							// 早前这里整个跳过 debtAccrue, 结果冻结期间债务一点不减 ——
+							// 实测 debt 卡在 180MB 不动、frozen 99% 持续 40 秒,
+							// 6GB 拷贝被压到 20MB/s(目标 40)。债务不衰减 = 永久冻结。
+							accR, accW := 0.0, 0.0
+							if appRateR >= s.target {
+								accR = float64(ddR)
+							}
+							if appRateW >= s.target {
+								accW = float64(ddW)
+							}
+							debtDevR = debtAccrue(debtDevR, accR, s.target, ddev)
+							debtDevW = debtAccrue(debtDevW, accW, s.target, ddev)
 						}
 					}
 				}
 			}
 
 			capB := debtCapBytes(s.target)
-			debtApp = debtClamp(debtApp, capB)
-			debtDev = debtClamp(debtDev, capB)
+			debtAppR = debtClamp(debtAppR, capB)
+			debtAppW = debtClamp(debtAppW, capB)
+			debtDevR = debtClamp(debtDevR, capB)
+			debtDevW = debtClamp(debtDevW, capB)
 			// 设备侧实测明显低于目标 = 欠账记账偏多(冻结期间在途 IO 被重复计入)。
-			// 两条欠账一起退, 否则 max() 取到大的那条照样冻着。
-			if s.disk != nil && devRate > 0 {
-				debtApp = debtCatchUp(debtApp, devRate, s.target)
-				debtDev = debtCatchUp(debtDev, devRate, s.target)
+			// 四条欠账一起退, 否则取到大的那条照样冻着。
+			if s.disk != nil && (devRateR > 0 || devRateW > 0) {
+				debtAppR = debtCatchUp(debtAppR, devRateR, s.target)
+				debtAppW = debtCatchUp(debtAppW, devRateW, s.target)
+				debtDevR = debtCatchUp(debtDevR, devRateR, s.target)
+				debtDevW = debtCatchUp(debtDevW, devRateW, s.target)
 			}
 			// 口径选择: 点了盘符就以**设备侧**为准, 没点才退回应用侧。
 			//
@@ -657,19 +717,31 @@ func (s *ioAppLimiter) run(frz *freezer) func() *ioAppReport {
 			//
 			// 反过来, 没点盘符时设备侧是"所有物理盘"口径, 别的程序的 IO 也会算进来
 			// (这才是当初 --io 40 被压到 22MB/s 的原因), 所以那时只能用应用侧。
-			debt := debtApp
-			if s.disk != nil && len(s.drives) > 0 && devRate > 0 {
-				debt = debtDev
-			} else if debtDev > debt {
-				debt = debtDev
+			//
+			// 两个方向各取一条欠账, 再取更严重的那个(debtWorst): 语义是
+			// 「读、写各自不超过目标」, 任一方超了就压。
+			var debtR, debtW float64
+			if s.disk != nil && len(s.drives) > 0 && (devRateR > 0 || devRateW > 0) {
+				debtR, debtW = debtDevR, debtDevW
+			} else {
+				debtR, debtW = debtAppR, debtAppW
+				if debtDevR > debtR {
+					debtR = debtDevR
+				}
+				if debtDevW > debtW {
+					debtW = debtDevW
+				}
 			}
+			debt := debtWorst(debtR, debtW)
 			dbg := func() {
 				if !debug || time.Since(lastDebug) < time.Second {
 					return
 				}
 				lastDebug = time.Now()
-				eprintf("[io-debug] app=%.1fMB/s dev=%.1fMB/s debt=%.0fMB(应用 %.0f 设备 %.0f) frozen=%.0f%% t=%s\n",
-					rate/1e6, devRate/1e6, debt/1e6, debtApp/1e6, debtDev/1e6,
+				eprintf("[io-debug] app=%.1f/%.1fMB/s dev=%.1f/%.1fMB/s debt=%.0fMB(读 %.0f 写 %.0f) frozen=%.0f%% t=%s\n",
+					float64(deltaR)/dt/1e6, float64(deltaW)/dt/1e6,
+					devRateR/1e6, devRateW/1e6,
+					debt/1e6, debtR/1e6, debtW/1e6,
 					100*s.frozenTotal.Seconds()/time.Since(s.start).Seconds(),
 					time.Since(s.start).Round(time.Second))
 			}
@@ -730,14 +802,18 @@ func (s *ioAppLimiter) run(frz *freezer) func() *ioAppReport {
 			elapsed:  el,
 			frozen:   s.frozenTotal.Seconds() / el,
 			avg:      meanRate(s.total, elapsed),
+			avgRead:  meanRate(s.read, elapsed),
 			avgWrite: meanRate(s.wrote, elapsed),
 			max:      s.maxRate,
 			maxWrite: s.maxWriteRate,
 			total:    s.total,
+			read:     s.read,
 			wrote:    s.wrote,
 		}
 		if s.disk != nil {
-			if end, _, ok := s.disk.totals(); ok && s.disk0OK && end > s.disk0 {
+			if end, endR, endW, ok := s.disk.totals(); ok && s.disk0OK && end > s.disk0 {
+				rep.diskAvgR = float64(endR-s.disk0R) / el
+				rep.diskAvgW = float64(endW-s.disk0W) / el
 				rep.diskAvg = float64(end-s.disk0) / el
 				rep.diskOK = true
 			}

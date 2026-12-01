@@ -128,6 +128,35 @@ func TestDebtCatchUp(t *testing.T) {
 	}
 }
 
+// TestDebtWorst 守住 --io 的语义: 读、写各自不超过目标, 不是读写合计。
+//
+// 若退回「合计」口径, 跨盘拷贝(读 40 + 写 40 = 80)会被当成超目标 2 倍而
+// 过度冻结, 盘上写入只剩目标的一半 —— 这正是这版要修的问题。
+func TestDebtWorst(t *testing.T) {
+	const target = 40e6
+	// 只有读超了: 取读
+	if got := debtWorst(10e6, 1e6); got != 10e6 {
+		t.Errorf("读超时应取读, got %.0f", got)
+	}
+	// 只有写超了: 取写
+	if got := debtWorst(1e6, 10e6); got != 10e6 {
+		t.Errorf("写超时应取写, got %.0f", got)
+	}
+	// 两个都超: 取更严重的
+	if got := debtWorst(30e6, 5e6); got != 30e6 {
+		t.Errorf("应取更严重的读, got %.0f", got)
+	}
+	// 都没超: 取大的那个(仍是 0 附近, 不冻结)
+	if got := debtWorst(0, 0); got != 0 {
+		t.Errorf("都没欠账应为 0, got %.0f", got)
+	}
+	// 关键回归: 读 40 + 写 40 在旧口径下是 80(超目标 1 倍),
+	// 新口径下各自 40 = 恰好达标, 一点都不该冻。
+	if got := debtWorst(target, target); got > target {
+		t.Errorf("读写各自恰好达标时不该产生额外欠账, got %.0f", got)
+	}
+}
+
 func TestMeanRate(t *testing.T) {
 	if got := meanRate(100e6, 2*time.Second); math.Abs(got-50e6) > 1 {
 		t.Errorf("meanRate = %.0f, want 50e6", got)

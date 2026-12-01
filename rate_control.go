@@ -57,6 +57,19 @@ func debtAccrue(debt, delta, target, dt float64) float64 {
 	return debt + delta - target*dt
 }
 
+// debtWorst 返回读、写两条欠账里更严重的那个。
+//
+// --io 的语义是「读、写各自不超过目标」, 不是「读写合计不超过目标」:
+// 跨盘拷贝(读 A 写 B)时读和写是两条独立的通道, 合起来算等于让它们互相抢额度 ——
+// 目标 40 的拷贝会变成"读 20 + 写 20", 盘上写入只有目标的一半。
+// 按方向各记一笔、取欠得多的那条来冻, 才是"任一方超了就压"。
+func debtWorst(debtRead, debtWrite float64) float64 {
+	if debtRead > debtWrite {
+		return debtRead
+	}
+	return debtWrite
+}
+
 // debtClamp 把欠账夹到 [0, capB]。
 func debtClamp(debt, capB float64) float64 {
 	if debt < 0 {

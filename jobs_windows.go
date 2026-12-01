@@ -984,12 +984,27 @@ func runWindows(L *limits, cmdArgs []string) int {
 
 	if L.ioMBps > 0 {
 		bw := int64(L.ioMBps * 1024 * 1024)
-		if err := setIoRateControl(job, bw, 0); err != nil {
+		// 内核层的 MaxBandwidth 是**单值、读写合计**(JOBOBJECT_IO_RATE_CONTROL_INFORMATION
+		// 没有分方向的字段), 而 --io 的语义是「读、写各自」。直接按 target 设, 内核会把
+		// 应用层刚放出去的读+写一起卡在 target 上 —— 实测应用侧写被压到 18~23(目标 40),
+		// 稳态设备侧 12~20, 正是"过度限速"。
+		//
+		// 所以内核层设 2×target 当兜底(挡住单个方向失控的极端情况), 精确的按方向限制
+		// 交给应用层。只有 --no-io-app(用户明确只要内核层)时才按 1×target 设,
+		// 并如实说明它只能按合计限。
+		kernelBW := bw * 2
+		if L.noIoApp {
+			kernelBW = bw
+		}
+		if err := setIoRateControl(job, kernelBW, 0); err != nil {
 			// 内核那层拿不到不致命: 应用级那层(见 io_app_windows.go)还能限, 但要如实说明
 			eprintf("[limit] 提示: Job 内核级 IO 限速不可用(%v), 只剩应用级限速\n", err)
 		}
 		if !L.noIoApp {
-			eprintf("[limit] 提示: --io 三层: 内核级(直写精确) + 应用级(缓冲写, 占空比挂起) + 主动刷盘(需管理员); 只要内核层加 --no-io-app\n")
+			eprintf("[limit] 提示: --io %dMB/s = 读、写各自的上限; 三层限速: 内核级(合计 %dMB/s 兜底, 挡住单方向失控) + 应用级(按方向精确, 占空比挂起) + 主动刷盘(需管理员); 只要内核层加 --no-io-app\n",
+				int(L.ioMBps), int(L.ioMBps*2))
+		} else {
+			eprintf("[limit] 提示: --no-io-app 只剩内核层, 而内核 API 只有单值带宽(读写合计) —— 实际按合计 %dMB/s 限, 不是读、写各自\n", int(L.ioMBps))
 		}
 	}
 
@@ -1136,23 +1151,24 @@ func runWindows(L *limits, cmdArgs []string) int {
 	}
 	if stopIoApp != nil {
 		rep := stopIoApp()
-		eprintf("[limit] io 目标 %.0fMB/s | 应用级实测(整棵树, 读写合计):\n", L.ioMBps)
-		// 读写分开报, 不合并成一个数。跨盘拷贝(读 A 写 B)时读和写各占一半额度,
-		// 只报合计会让人以为"目标 40 却只写到 20"是没限住;反过来只报写又会对不上目标。
-		eprintf("[limit]   写提交 均值 %.1fMB/s (其中只写 %.1fMB/s)  峰值 %.1fMB/s (共 %.2f GB 读写)\n",
-			rep.avg/1e6, rep.avgWrite/1e6, rep.max/1e6, float64(rep.total)/1e9)
+		eprintf("[limit] io 目标 %.0fMB/s(读、写各自)| 应用级实测(整棵树):\n", L.ioMBps)
+		// 读、写分开报, 不合并成一个数。--io 的语义是「任一方不超过目标」,
+		// 合成一个合计数会让人以为"目标 40 却只写到 20"是没限住。
+		eprintf("[limit]   应用侧 读 %.1fMB/s 写 %.1fMB/s (合计 %.1fMB/s)  峰值合计 %.1fMB/s\n",
+			rep.avgRead/1e6, rep.avgWrite/1e6, rep.avg/1e6, rep.max/1e6)
 		if rep.diskOK {
-			eprintf("[limit]   设备侧 均值 %.1fMB/s 峰值 %.1fMB/s(点名盘读写合计, 同盘其他程序也算)\n",
-				rep.diskAvg/1e6, rep.diskMax/1e6)
-			// 设备侧明显低于应用侧: 说明有一部分应用侧 IO 没真的落到盘上。
-			// 最常见的是**读命中缓存**(读计数照样加, 磁盘上没有对应字节), 别当成"设备侧漏采"。
-			if rep.avg > 0 && rep.diskAvg < 0.7*rep.avg {
+			eprintf("[limit]   设备侧 读 %.1fMB/s 写 %.1fMB/s(点名盘, 同盘其他程序也算)\n",
+				rep.diskAvgR/1e6, rep.diskAvgW/1e6)
+			// 按**方向**比, 不比合计: 应用侧读计数包含"命中缓存的读"(那些字节没上盘),
+			// 所以设备侧读会明显小于应用侧读, 而写通常对得上。
+			// 拿合计去比会得出"低了 49%"这种没意义的结论 —— 两个口径本来就不是同一件事。
+			if rep.avgRead > 0 && rep.diskAvgR < 0.5*rep.avgRead {
 				if len(L.ioDrives) == 0 {
-					eprintf("[limit]   提示: 设备侧比应用侧低 %.0f%% —— 没点盘符时设备侧是整盘口径, 命中缓存的读也算在应用侧, 两边本来就不等\n",
-						100*(1-rep.diskAvg/rep.avg))
+					eprintf("[limit]   提示: 设备侧读(%.1fMB/s)远低于应用侧读(%.1fMB/s) —— 没点盘符时设备侧是整盘口径, 且命中缓存的读不上盘, 两边本来就不等\n",
+						rep.diskAvgR/1e6, rep.avgRead/1e6)
 				} else {
-					eprintf("[limit]   提示: 设备侧(只算 %v)比应用侧低 %.0f%% —— 差额多半是命中缓存的读, 那些字节没上盘; 若确实还有别的盘参与, 把盘符补上\n",
-						L.ioDrives, 100*(1-rep.diskAvg/rep.avg))
+					eprintf("[limit]   提示: 设备侧读(%.1fMB/s)远低于应用侧读(%.1fMB/s) —— 差额是命中缓存的读, 那些字节没上盘; 若确实还有别的盘参与, 把盘符补上\n",
+						rep.diskAvgR/1e6, rep.avgRead/1e6)
 				}
 			}
 		}

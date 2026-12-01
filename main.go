@@ -199,7 +199,7 @@ func usage(me string) {
 	eprintf("  --cpu <百分比>      CPU 硬顶, 如 25%% (1%%..100%%, 相对整机算力)\n")
 	eprintf("  --mem <大小>        单进程内存硬顶, 如 512M / 4G\n")
 	eprintf("  --mem-total <大小>  整棵树内存硬顶\n")
-	eprintf("  --io <MB/s>         磁盘 IO 速率上限(读写合计)\n")
+	eprintf("  --io <MB/s>         磁盘 IO 速率上限(读、写各自不超过它)\n")
 	eprintf("  --iops <次数/s> [盘...]  设备层事务数/秒上限(≈ HDD 寻道频率)\n")
 	eprintf("  --procs <个数>      进程数上限(整棵树)\n")
 	eprintf("  --affinity <掩码>   CPU 亲和性, 如 0x0F 或 0,2-5\n")
