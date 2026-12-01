@@ -73,8 +73,10 @@ func TestFreezeFor(t *testing.T) {
 }
 
 func TestClampFreeze(t *testing.T) {
-	if got := clampFreeze(1*time.Millisecond, time.Second); got != ioAppChunkMin {
-		t.Errorf("下限没夹住: %v", got)
+	// 不足一块就原样返回(不抬到 ioAppChunkMin) —— 抬升会让每轮白冻 250ms,
+	// 实测把 robocopy /J 压到目标的一半; 调用方据此判断"还不够冻, 先攒着"。
+	if got := clampFreeze(1*time.Millisecond, time.Second); got != time.Millisecond {
+		t.Errorf("不足一块时应原样返回, got %v", got)
 	}
 	if got := clampFreeze(time.Minute, time.Minute); got != ioAppChunkMax {
 		t.Errorf("上限没夹住: %v", got)
@@ -99,6 +101,30 @@ func TestRateIdle(t *testing.T) {
 	}
 	if !rateIdle(999, 0) {
 		t.Error("目标为 0 时不应要求冻结")
+	}
+}
+
+func TestDebtCatchUp(t *testing.T) {
+	const target = 40e6
+	// 达标或高于目标: 一点都不能退, 否则限速会自己放松
+	for _, dev := range []float64{target, target * 0.8, target * 1.5} {
+		if got := debtCatchUp(100e6, dev, target); got != 100e6 {
+			t.Errorf("dev=%.0f 不该退欠账, got %.0f", dev, got)
+		}
+	}
+	// 明显低于目标(60% 以下): 退
+	if got := debtCatchUp(100e6, target*0.3, target); got >= 100e6 {
+		t.Errorf("实测 30%% 目标时应退欠账, got %.0f", got)
+	}
+	// 没有设备侧数据 / 没欠账: 不动
+	if got := debtCatchUp(100e6, 0, target); got != 100e6 {
+		t.Errorf("devRate=0 不该动, got %.0f", got)
+	}
+	if got := debtCatchUp(0, target*0.1, target); got != 0 {
+		t.Errorf("欠账为 0 不该动, got %.0f", got)
+	}
+	if got := debtCatchUp(100e6, target*0.1, 0); got != 100e6 {
+		t.Errorf("目标为 0 不该动, got %.0f", got)
 	}
 }
 

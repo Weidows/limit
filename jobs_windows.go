@@ -1137,11 +1137,24 @@ func runWindows(L *limits, cmdArgs []string) int {
 	if stopIoApp != nil {
 		rep := stopIoApp()
 		eprintf("[limit] io 目标 %.0fMB/s | 应用级实测(整棵树, 读写合计):\n", L.ioMBps)
-		eprintf("[limit]   写提交 均值 %.1fMB/s  峰值 %.1fMB/s (共 %.2f GB) —— 缓存会先吃掉突发, 这个数可能高于目标\n",
-			rep.avg/1e6, rep.max/1e6, float64(rep.total)/1e9)
+		// 读写分开报, 不合并成一个数。跨盘拷贝(读 A 写 B)时读和写各占一半额度,
+		// 只报合计会让人以为"目标 40 却只写到 20"是没限住;反过来只报写又会对不上目标。
+		eprintf("[limit]   写提交 均值 %.1fMB/s (其中只写 %.1fMB/s)  峰值 %.1fMB/s (共 %.2f GB 读写)\n",
+			rep.avg/1e6, rep.avgWrite/1e6, rep.max/1e6, float64(rep.total)/1e9)
 		if rep.diskOK {
-			eprintf("[limit]   设备侧 均值 %.1fMB/s 峰值 %.1fMB/s(整盘口径, 同盘其他程序也算) —— 这才是磁盘实际被压到的速度\n",
+			eprintf("[limit]   设备侧 均值 %.1fMB/s 峰值 %.1fMB/s(点名盘读写合计, 同盘其他程序也算)\n",
 				rep.diskAvg/1e6, rep.diskMax/1e6)
+			// 设备侧明显低于应用侧: 说明有一部分应用侧 IO 没真的落到盘上。
+			// 最常见的是**读命中缓存**(读计数照样加, 磁盘上没有对应字节), 别当成"设备侧漏采"。
+			if rep.avg > 0 && rep.diskAvg < 0.7*rep.avg {
+				if len(L.ioDrives) == 0 {
+					eprintf("[limit]   提示: 设备侧比应用侧低 %.0f%% —— 没点盘符时设备侧是整盘口径, 命中缓存的读也算在应用侧, 两边本来就不等\n",
+						100*(1-rep.diskAvg/rep.avg))
+				} else {
+					eprintf("[limit]   提示: 设备侧(只算 %v)比应用侧低 %.0f%% —— 差额多半是命中缓存的读, 那些字节没上盘; 若确实还有别的盘参与, 把盘符补上\n",
+						L.ioDrives, 100*(1-rep.diskAvg/rep.avg))
+				}
+			}
 		}
 		eprintf("[limit]   冻结占空比 %.1f%% | 运行 %.1fs\n", rep.frozen*100, rep.elapsed)
 	}

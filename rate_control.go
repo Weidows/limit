@@ -44,6 +44,12 @@ const (
 
 	// idleRatio 视为"已达标"的欠账比例(欠账/目标 < 3ms 就当没有欠账)。
 	idleRatio = 0.003
+
+	// 欠账纠正(见 debtCatchUp):
+	//   实测低于目标 underRatio 倍时才动手 —— 只纠正"明显压过了头", 不干预正常抖动。
+	//   每次乘 catchUpDecay, 约每秒放掉 45%, 三秒内收敛, 不会跳变。
+	underRatio   = 0.60
+	catchUpDecay = 0.55
 )
 
 // debtAccrue 累计欠账: 观测到 delta 字节、耗时 dt 秒, 目标是 target 字节/秒。
@@ -70,6 +76,24 @@ func debtCapBytes(target float64) float64 {
 	return minDebtCap
 }
 
+// debtCatchUp 在「设备侧实测明显低于目标」时放掉一部分欠账。
+//
+// 为什么需要: 同步大块 IO(robocopy /J、部分解压路径)在进程被挂起时, 那次
+// WriteFile 仍在内核里继续, 完成后的字节会被算进下一次采样。于是欠账在冻结期间
+// 继续增长 → 冻得更久 → 实测速率掉到目标的一半(实测 --io 40 的 /J 只有 18.7)。
+//
+// 这是"欠账记账偏多"的自我纠正: 只有在真的低于目标 60% 时才退, 正常达标时不干预,
+// 所以不会把限速放松掉。devRate<=0(没设备侧数据)时不动。
+func debtCatchUp(debt, devRate, target float64) float64 {
+	if debt <= 0 || devRate <= 0 || target <= 0 {
+		return debt
+	}
+	if devRate >= target*underRatio {
+		return debt
+	}
+	return debt * catchUpDecay
+}
+
 // freezeFor 还这笔欠账要冻多久(未按 ioAppChunkMin/Max 与剩余预算夹紧)。
 func freezeFor(debt, target float64) time.Duration {
 	if target <= 0 || debt <= 0 {
@@ -78,11 +102,13 @@ func freezeFor(debt, target float64) time.Duration {
 	return time.Duration(debt / target * float64(time.Second))
 }
 
-// clampFreeze 按单次冻结上下限与一轮剩余预算夹紧冻结时长。
+// clampFreeze 把冻结时长夹到 [0, budgetLeft] 与单块上限。
+//
+// 这里**不做下限抬升**: 早前把"欠账只够冻 3ms"也抬到 ioAppChunkMin(250ms), 于是
+// 每轮都白冻 250ms, 一秒四轮就把时间吃干净 —— 实测 robocopy /J 出现
+// "debt=0MB 但 frozen=97%", 写入被压到目标的一半。
+// 欠账不够一块时该做的是"先不冻、让它攒", 由调用方判断(见 io_app_windows.go)。
 func clampFreeze(d, budgetLeft time.Duration) time.Duration {
-	if d < ioAppChunkMin {
-		d = ioAppChunkMin
-	}
 	if d > ioAppChunkMax {
 		d = ioAppChunkMax
 	}
