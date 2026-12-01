@@ -73,7 +73,7 @@ func TestFreezeFor(t *testing.T) {
 }
 
 func TestClampFreeze(t *testing.T) {
-	// 不足一块就原样返回(不抬到 ioAppChunkMin) —— 抬升会让每轮白冻 250ms,
+	// 不足一块就原样返回(不抬到 250ms) —— 抬升会让每轮白冻 250ms,
 	// 实测把 robocopy /J 压到目标的一半; 调用方据此判断"还不够冻, 先攒着"。
 	if got := clampFreeze(1*time.Millisecond, time.Second); got != time.Millisecond {
 		t.Errorf("不足一块时应原样返回, got %v", got)

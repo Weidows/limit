@@ -13,7 +13,7 @@ import "time"
 //  3. 达标判定按相对量(欠账/目标 < 3ms), 不用绝对值 —— 目标可大可小。
 const (
 	ioAppTick     = 20 * time.Millisecond // 达标时的采样周期
-	ioAppChunkMin = 50 * time.Millisecond // 单次冻结下限
+	ioAppChunkMin = 50 * time.Millisecond // 值得冻的最小量: 不足这个就先攒着, 不冻
 	// 单次冻结上限 = 一轮预算: 冻结块越短, "恢复→采样→再挂起"的间隙越多, 每个间隙里缓冲写
 	// 都会吐出 natural*gap 字节, 于是"能做到的最低平均速率 ≈ natural*gap/(块长+gap)"。
 	// 块长 2s 时, 自然 2GB/s 的负载最低只能压到 ~15MB/s(实测就是这么被卡住的);
@@ -104,7 +104,7 @@ func freezeFor(debt, target float64) time.Duration {
 
 // clampFreeze 把冻结时长夹到 [0, budgetLeft] 与单块上限。
 //
-// 这里**不做下限抬升**: 早前把"欠账只够冻 3ms"也抬到 ioAppChunkMin(250ms), 于是
+// 这里**不做下限抬升**: 早前把"欠账只够冻 3ms"也抬到 250ms, 于是
 // 每轮都白冻 250ms, 一秒四轮就把时间吃干净 —— 实测 robocopy /J 出现
 // "debt=0MB 但 frozen=97%", 写入被压到目标的一半。
 // 欠账不够一块时该做的是"先不冻、让它攒", 由调用方判断(见 io_app_windows.go)。
