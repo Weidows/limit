@@ -10,11 +10,19 @@ param(
   [switch]$Force
 )
 $ErrorActionPreference = "Stop"
-$sevenZ = "C:\Program Files\7-Zip\7z.exe"
-if (-not (Test-Path $sevenZ)) {
-  $cand = (Get-Command 7z -ErrorAction SilentlyContinue).Source
-  if ($cand) { $sevenZ = $cand } else { throw "找不到 7z.exe" }
+# 7z 路径自动探测: 不假设装在某个固定位置。Scoop / Program Files / LOCALAPPDATA 都试,
+# 都不行就报错退出(不静默用错工具)。
+$sevenZ = $null
+foreach ($c in @(
+    (Get-Command 7z.exe -ErrorAction SilentlyContinue).Source,
+    (Join-Path $env:ProgramFiles "7-Zip\7z.exe"),
+    (Join-Path ${env:ProgramFiles(x86)} "7-Zip\7z.exe"),
+    (Join-Path $env:LOCALAPPDATA "Programs\7-Zip\7z.exe"),
+    (Join-Path $env:USERPROFILE "scoop\apps\7zip\current\7z.exe")
+  )) {
+  if ($c -and (Test-Path $c)) { $sevenZ = $c; break }
 }
+if (-not $sevenZ) { throw "找不到 7z.exe: 装 7-Zip, 或 scoop install 7zip" }
 
 $fix = Join-Path $Root "fixtures"
 New-Item -ItemType Directory -Force -Path $fix | Out-Null

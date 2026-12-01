@@ -23,8 +23,19 @@ param(
 )
 $ErrorActionPreference = "Stop"
 # (probe: 暂时注释) try { [Console]::OutputEncoding = [Text.Encoding]::UTF8 } catch { }
-$sevenZ = "C:\Program Files\7-Zip\7z.exe"
-if (-not (Test-Path $sevenZ)) { $sevenZ = (Get-Command 7z).Source }
+# 7z 路径自动探测: 不假设装在某个固定位置。Scoop / Program Files / LOCALAPPDATA 都试,
+# 都不行就报错退出(不静默用错工具)。
+$sevenZ = $null
+foreach ($c in @(
+    (Get-Command 7z.exe -ErrorAction SilentlyContinue).Source,
+    (Join-Path $env:ProgramFiles "7-Zip\7z.exe"),
+    (Join-Path ${env:ProgramFiles(x86)} "7-Zip\7z.exe"),
+    (Join-Path $env:LOCALAPPDATA "Programs\7-Zip\7z.exe"),
+    (Join-Path $env:USERPROFILE "scoop\apps\7zip\current\7z.exe")
+  )) {
+  if ($c -and (Test-Path $c)) { $sevenZ = $c; break }
+}
+if (-not $sevenZ) { throw "找不到 7z.exe: 装 7-Zip, 或 scoop install 7zip" }
 
 # -File 方式调用时参数不会被拆成数组(-Only a,b 会变成一个字符串), 这里统一拆开
 $Only = @($Only | ForEach-Object { $_ -split ',' } | Where-Object { $_ })
