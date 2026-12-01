@@ -101,11 +101,15 @@ powershell -ExecutionPolicy Bypass -File tests\lab\run-acceptance.ps1   # 真机
 
 - 阈值调小（4MB）→ 每 100ms 刷一次，磁盘光忙着刷，稳定段只到 12.5MB/s（目标 40），**过度限速**
 - 阈值调大（16MB）→ 一次 flush 吐出 16MB，设备侧尖峰到 485MB/s，**突发更狠**
-- 中间值（8MB）→ 脏页稳在 26MB 下不去（那 26MB 是 C/D/F 上别人的脏页）
+- 中间值（8MB）→ 脏页稳在 26MB 下不去（那 26MB 是别的盘上别人的脏页）
 
-**结论：这个阈值没有"既不平又不过度限速"的取值。** 刷盘层只能保证"长期平均受控"，
-不能保证"任何一秒都不超目标"。别在这上面继续调参——要压单秒峰值只能换机制
-（比如按进程定位脏页、或用 `--iops` 在设备层直接限事务率）。
+现在的做法不再赌单一阈值，而是两件事叠加：
+
+- `flushDirtyHigh(target)` 随目标缩放（16MB 下限 ~ 64MB 上限，400ms 窗口）
+- **设备侧门控**：磁盘已经到目标就先不刷，避免自己制造尖峰
+
+**结论：刷盘层只能保证"长期平均受控"，不能保证"任何一秒都不超目标"。** 别在这上面继续调参——
+要压单秒峰值只能换机制（比如按进程定位脏页、或用 `--iops` 在设备层直接限事务率）。
 
 ### 6. 缓存会把你的控制律废掉
 
@@ -124,11 +128,16 @@ powershell -ExecutionPolicy Bypass -File tests\lab\run-acceptance.ps1   # 真机
 |---|---|---|
 | `ioAppDebtCap` | 8.0（目标×秒） | 单次冻结被压到几百毫秒，占空比压不下去：目标 20 实测只到 70MB/s |
 | `ioAppChunkMax` | = `ioAppBudget`（8s） | 块越短，"恢复→采样→再挂起"的间隙越多；每个间隙缓冲写能吐 natural×gap |
+| `ioAppChunkMin` | 50ms | **不是冻结下限**，是"值得冻的最小量"：不足就先攒着。当成下限抬升会让每轮白冻，占空比被吃光 |
 | `ioAppBudget` | 8s | 一轮能连续冻多久；太小会在"预算用尽→让出"之间来回 |
 | `devSampleEvery` | 1s | 短于计数器刷新周期没意义 |
+| `underRatio` / `catchUpDecay` | 0.60 / 0.55 | `debtCatchUp`：实测低于目标 60% 时退欠账（纠正冻结期间在途 IO 被重复计入）。调大 `underRatio` 会在正常抖动时也退，限速变松 |
 
 物理下限：`能做到的最低平均速率 ≈ natural × gap / (块长 + gap)`。自然 2GB/s、gap 15ms、块 8s
 时约 4MB/s —— **目标比这个更低就只能"尽量慢"，不是 bug**。
+
+`clampFreeze` 只夹上限与剩余预算，**不做下限抬升**。这条被踩过：欠账只够冻 3ms 时抬到 250ms，
+一秒四轮把时间吃干净，实测 `/J` 出现 `debt=0 但 frozen=97%`。
 
 ## 结构对照
 
@@ -140,7 +149,11 @@ powershell -ExecutionPolicy Bypass -File tests\lab\run-acceptance.ps1   # 真机
 | `rate_control.go` | 控制律纯函数（与平台无关，有单测） |
 | `cgroup_linux.go` / `run_linux.go` | cgroup v2（`cpu.max`/`memory.max`/`io.max`/`pids.max`），建 cgroup 前先 `probe()` |
 | `run_darwin.go` | rlimit + nice + taskpolicy + 占空比；做不到的选项明确拒绝 |
-| `tests/lab/*.ps1` | 固件生成 + 验收harness |
+| `tests/lab/*.ps1` | 固件生成 + 验收 harness |
+| `tests/lab/devsampler` | 设备侧采样器（自维护 PDH query，验收唯一的可信口径） |
+| `tests/lab/burn`、`alloc` | CPU / 内存负载（纯 Go，脚本缺了会自动 `go build`） |
+| `tests/lab/mkdata` | 可压缩/不可压缩源数据生成 |
+| `docs/MEASURED.md` | 逐场景实测数据；`README.md` 只留结论文档 |
 
 ## 已知限制（写进文档，别当 bug 修）
 
