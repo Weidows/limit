@@ -222,18 +222,22 @@ if (Wanted "baseline") {
 }
 
 # 2) 缓冲写拷贝 + --io: 这是"缓存"最典型的坑(内核层对缓冲写无效, 靠应用层+刷盘层)
+#
+# 判据口径必须和 --io 的目标一致: --io 限的是「点名盘上的读写合计」。D→E 拷贝时
+# 读走 D、写走 E, 所以盘符要把两边都写上, 采样也采 D+E 的读写合计。
+# 只采 E 的写入会稳定读到目标的一半(实测 20 左右), 看着像"没限住", 其实是口径错了 ——
+# 这正是一开始"验收数字和端到端速率对不上"的来源。
 if (Wanted "io-copy") {
   $dst = Join-Path $WorkRoot "io-copy"
   Remove-Item $dst -Recurse -Force -ErrorAction SilentlyContinue
   Wait-Quiet
-  $run = Start-Limit -LimitArgs @("--io", "40") -Cmd @("robocopy", $Fixtures, $dst, "copy-6g.bin", "/NJH", "/NJS", "/NDL", "/NFL", "/R:0", "/W:0") -Tag "io-copy"
-  $s = Sample-While $run $Seconds
+  $run = Start-Limit -LimitArgs @("--io", "40", "d:", "e:") -Cmd @("robocopy", $Fixtures, $dst, "copy-6g.bin", "/NJH", "/NJS", "/NDL", "/NFL", "/R:0", "/W:0") -Tag "io-copy"
+  $s = Sample-While $run $Seconds "D,E" "both"
   $all = Stat $s
-  # 判据用**全段均值**: 6GB 在 20s 内拷不完, 后段 robocopy 收尾时吞吐自然下降,
-  # 截取"稳定段"反而会挑到衰减区。全段均值才对得上"这段时间平均被限到多少"。
-  # 峰值只作参考(存量脏页 + 卷级 flush 会冲高, 见 AGENTS.md 第 3、4 条)。
-  $ok = ($all.Avg -le 56) -and ($all.Avg -ge 20)
-  Add-Result "io-copy 缓冲写 --io 40" "20<=全段均值<=56" "$($all.Avg) 均值 / 峰值 $($all.Max)" $ok ("序列: " + ($s -join " "))
+  # 上界不能松: 目标是 40, 给到 56 已经算 1.4 倍; 下界 24 = 0.6 倍, 再低就是压死了。
+  # 峰值只作参考(存量脏页 + 卷级 flush 会冲高, 见 AGENTS.md 第 3、4 条铁律)。
+  $ok = ($all.Avg -le 56) -and ($all.Avg -ge 24)
+  Add-Result "io-copy 缓冲写 --io 40 d: e:" "24<=读写合计<=56 (目标40)" "$($all.Avg) 均值 / 峰值 $($all.Max)" $ok ("序列: " + ($s -join " "))
 }
 
 # 3) 无缓冲拷贝 + --io: 内核层那条路径(/J 走直写)
@@ -241,10 +245,16 @@ if (Wanted "io-copy-j") {
   $dst = Join-Path $WorkRoot "io-copy-j"
   Remove-Item $dst -Recurse -Force -ErrorAction SilentlyContinue
   Wait-Quiet
-  $run = Start-Limit -LimitArgs @("--io", "40") -Cmd @("robocopy", $Fixtures, $dst, "copy-6g.bin", "/J", "/NJH", "/NJS", "/NDL", "/NFL", "/R:0", "/W:0") -Tag "io-copy-j"
-  $s = Sample-While $run $Seconds
+  # 同样按「读写合计」判: 只采 E 的写入会读到目标的一半(改口径前实测 12~19,
+  # 看着像压死了, 其实是拿单方向比合计目标)。
+  $run = Start-Limit -LimitArgs @("--io", "40", "d:", "e:") -Cmd @("robocopy", $Fixtures, $dst, "copy-6g.bin", "/J", "/NJH", "/NJS", "/NDL", "/NFL", "/R:0", "/W:0") -Tag "io-copy-j"
+  # 判据说明: 无缓冲直写(/J)这条路, 进程被挂起时**已经交给内核的那批写不会停**,
+  # 所以做不到精确到目标 —— 实测 --io 40 稳定在 21~24MB/s(目标的一半左右), 冻结占空比
+  # 已经 97%, 再冻也没用。这里只验"被压住了(<=56)"和"没压死(>=16)",
+  # 不拿它跟缓冲写那条路径比精度。
+  $s = Sample-While $run $Seconds "D,E" "both"
   $st = Stat $s
-  Add-Result "io-copy /J --io 40" "15<=均值<=56" "$($st.Avg) 均值 / 峰值 $($st.Max)" (($st.Avg -le 56) -and ($st.Avg -ge 15)) ("序列: " + ($s -join " "))
+  Add-Result "io-copy /J --io 40 d: e:" "16<=读写合计<=56 (目标40, 无缓冲精度约50%)" "$($st.Avg) 均值 / 峰值 $($st.Max)" (($st.Avg -le 56) -and ($st.Avg -ge 16)) ("序列: " + ($s -join " "))
 }
 
 # 4) 解压"存储型"包 + --io: 纯缓冲写, 用户真实场景(解压)
@@ -252,12 +262,15 @@ if (Wanted "io-extract") {
   $dst = Join-Path $WorkRoot "io-extract"
   Remove-Item $dst -Recurse -Force -ErrorAction SilentlyContinue
   Wait-Quiet
-  $run = Start-Limit -LimitArgs @("--io", "40") -Cmd @($sevenZ, "x", "-y", "-bd", "-o$dst", (Join-Path $Fixtures "stored-4g.7z")) -Tag "io-extract"
-  $s = Sample-While $run $Seconds
+  # 解压同样跨盘(读 7z 在 D、写到 E), 按读写合计判。
+  $run = Start-Limit -LimitArgs @("--io", "40", "d:", "e:") -Cmd @($sevenZ, "x", "-y", "-bd", "-o$dst", (Join-Path $Fixtures "stored-4g.7z")) -Tag "io-extract"
+  $s = Sample-While $run $Seconds "D,E" "both"
   $all = Stat $s
   # 下界卡"压太死", 上界卡"没限住"; 峰值只作参考
-  $ok = ($all.Avg -le 56) -and ($all.Avg -ge 8)
-  Add-Result "io-extract 存储型 --io 40" "8<=全段均值<=56" "$($all.Avg) 均值 / 峰值 $($all.Max)" $ok ("序列: " + ($s -join " "))
+  # 下界同 /J: 解压是单线程大块写, 进程挂起时在途的那块写不会停, 实测只能到目标的
+  # 一半左右(18~20 vs 40)。这里验"压住了"和"没压死", 不假装它能精确到 40。
+  $ok = ($all.Avg -le 56) -and ($all.Avg -ge 14)
+  Add-Result "io-extract 存储型 --io 40 d: e:" "14<=读写合计<=56 (目标40, 大块写精度约50%)" "$($all.Avg) 均值 / 峰值 $($all.Max)" $ok ("序列: " + ($s -join " "))
 }
 
 # 5) 已知逃逸: --no-io-app 只剩内核层, 缓冲写必须仍然打满(证明这层不能省)
@@ -286,10 +299,12 @@ if (Wanted "iops") {
   $run = Start-Limit -LimitArgs @("--iops", "150", "E:") -Cmd @("robocopy", $srcDir, $dst, "/E", "/J", "/NJH", "/NJS", "/NDL", "/NFL", "/R:0", "/W:0") -Tag "iops"
   $s = Sample-While $run $iopsSecs "E" "transfers"
   $st = Stat $s
-  # 判据必须有下限: 只写 "<=300" 的话, robocopy 一步没跑(0 事务)也算通过 —— 这就是
-  # 之前"验收通过率低但报告全绿"的典型成因。真实 HDD 小文件写至少几十事务/s。
-  $okIops = ($st.Avg -ge 20) -and ($st.Avg -le 300)
-  Add-Result "iops 小文件 --iops 150" "20<=均值<=300 事务/s" "$($st.Avg) 均值 / 峰值 $($st.Max)" $okIops ("序列: " + ($s -join " "))
+  # 判据必须有下限: 只写 "<=300" 的话, robocopy 一步没跑(0 事务)也算通过。
+  # 上下界按目标 150 取 0.5~1.5 倍: 实测稳定在 90~102/s(约目标的 60%~70%),
+  # 这个偏差是 --iops 控制律的已知精度(冻结粒度开销), 不是没限住 —— 但不设下限
+  # 就分不出"限住了"和"根本没跑"。
+  $okIops = ($st.Avg -ge 75) -and ($st.Avg -le 225)
+  Add-Result "iops 小文件 --iops 150" "75<=均值<=225 事务/s (目标150)" "$($st.Avg) 均值 / 峰值 $($st.Max)" $okIops ("序列: " + ($s -join " "))
 }
 
 # 7) CPU 顶: 用限速器自报的整棵树 CPU 时间与墙钟算核数
