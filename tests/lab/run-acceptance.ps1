@@ -19,7 +19,7 @@ param(
   [int]$Seconds = 20,
   [string]$Fixtures = "D:\test\limit\fixtures",
   [string]$WorkRoot = "E:\test\limit\work",
-  [string]$ResultRoot = "<结果目录>"
+  [string]$ResultRoot = "D:\test\limit\results"
 )
 $ErrorActionPreference = "Stop"
 # (probe: 暂时注释) try { [Console]::OutputEncoding = [Text.Encoding]::UTF8 } catch { }
@@ -44,6 +44,20 @@ $repo = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 if (-not $Exe) { $Exe = Join-Path $repo "limit.exe" }
 if (-not (Test-Path $Exe)) { throw "找不到被测程序: $Exe" }
 $Exe = (Resolve-Path $Exe).Path
+
+# 负载/采样小工具都是纯标准库 Go 程序, 缺了就现场编译 —— 别让人先手动 go build 一遍
+function Get-Helper([string]$Name) {
+  $exe = Join-Path $repo "tests\lab\$Name\$Name.exe"
+  if (Test-Path $exe) { return $exe }
+  $src = Join-Path $repo "tests\lab\$Name"
+  if (-not (Test-Path $src)) { return $null }
+  Push-Location $src
+  try {
+    & go build -trimpath -o "$Name.exe" . 2>$null
+  } finally { Pop-Location }
+  if (Test-Path $exe) { return $exe }
+  return $null
+}
 
 if (-not (Test-Path $Fixtures)) { throw "固件不存在: $Fixtures —— 先跑 tests\lab\make-fixtures.ps1" }
 New-Item -ItemType Directory -Force -Path $WorkRoot | Out-Null
@@ -320,8 +334,8 @@ if (Wanted "iops") {
 
 # 7) CPU 顶: 用限速器自报的整棵树 CPU 时间与墙钟算核数
 if (Wanted "cpu") {
-  $burn = Join-Path $repo "tests\burn.exe"
-  if (Test-Path $burn) {
+  $burn = Get-Helper "burn"
+  if ($burn) {
     $t0 = Get-Date
     $run = Start-Limit -LimitArgs @("--cpu", "25%", "--timeout", "$Seconds") -Cmd @($burn, "8", "8") -Tag "cpu"
     $run.Proc.WaitForExit()
@@ -337,30 +351,30 @@ if (Wanted "cpu") {
     $ok = ($cores -ge $want * 0.6) -and ($cores -le $want * 1.4)
     Add-Result "cpu 25%" "约 $([math]::Round($want,1)) 核(±40%)" "$([math]::Round($cores,2)) 核 / 墙钟 $([math]::Round($wall,1))s" $ok $line
   } else {
-    Add-Result "cpu 25%" "-" "缺少 tests\burn.exe" $false
+    Add-Result "cpu 25%" "-" "缺少 tests\lab\burn (go build 失败?)" $false
   }
 }
 
 # 8) --mem: 单进程内存硬顶(撞顶分配失败)
 if (Wanted "mem") {
-  $alloc = Join-Path $repo "tests\alloc.exe"
-  if (Test-Path $alloc) {
+  $alloc = Get-Helper "alloc"
+  if ($alloc) {
     $run = Start-Limit -LimitArgs @("--mem", "256M", "--timeout", "20") -Cmd @($alloc, "512") -Tag "mem"
     $run.Proc.WaitForExit()
     $code = $run.Proc.ExitCode
     Add-Result "mem 256M (申请 512M)" "退出码非 0" $code ($code -ne 0) "撞顶时分配失败"
-  } else { Add-Result "mem 256M" "-" "缺少 tests\alloc.exe" $false }
+  } else { Add-Result "mem 256M" "-" "缺少 tests\lab\alloc (go build 失败?)" $false }
 }
 
 # 9) --mem-total: 整棵树内存硬顶
 if (Wanted "memtotal") {
-  $alloc = Join-Path $repo "tests\alloc.exe"
-  if (Test-Path $alloc) {
+  $alloc = Get-Helper "alloc"
+  if ($alloc) {
     $run = Start-Limit -LimitArgs @("--mem-total", "512M", "--timeout", "30") -Cmd @($alloc, "2048") -Tag "memtotal"
     $run.Proc.WaitForExit()
     $code = $run.Proc.ExitCode
     Add-Result "mem-total 512M (申请 2G)" "退出码非 0" $code ($code -ne 0) "整棵树撞顶"
-  } else { Add-Result "mem-total 512M" "-" "缺少 tests\alloc.exe" $false }
+  } else { Add-Result "mem-total 512M" "-" "缺少 tests\lab\alloc (go build 失败?)" $false }
 }
 
 # 10) --timeout: 退出码必须 124(同 coreutils timeout), 且不留孤儿
@@ -377,8 +391,8 @@ if (Wanted "timeout") {
 
 # 11) --affinity / --prio: 读子进程实际生效的值
 if (Wanted "affinity") {
-  $burn = Join-Path $repo "tests\burn.exe"
-  if (Test-Path $burn) {
+  $burn = Get-Helper "burn"
+  if ($burn) {
     $run = Start-Limit -LimitArgs @("--affinity", "0x3", "--prio", "idle", "--timeout", "8") -Cmd @($burn, "8", "8") -Tag "affinity"
     Start-Sleep -Seconds 2
     $child = Get-Process -Name burn -ErrorAction SilentlyContinue | Select-Object -First 1
@@ -386,7 +400,7 @@ if (Wanted "affinity") {
     $prio = if ($child) { $child.PriorityClass } else { "?" }
     if (-not $run.Proc.HasExited) { $run.Proc.Kill() }
     Add-Result "affinity 0x3 / prio idle" "掩码 3, Idle" "$mask / $prio" (($mask -eq 3) -and ($prio -eq "Idle"))
-  } else { Add-Result "affinity" "-" "缺少 tests\burn.exe" $false }
+  } else { Add-Result "affinity" "-" "缺少 tests\lab\burn (go build 失败?)" $false }
 }
 
 # 12) 杀 limit 时子进程必须一起走(默认 kill-on-close)
