@@ -38,7 +38,7 @@ powershell -ExecutionPolicy Bypass -File tests\lab\run-acceptance.ps1   # 真机
 `tests\lab\make-fixtures.ps1` 幂等：尺寸/类型对得上就跳过。**不要每次重建**——机械盘上重建要几分钟，
 "每次都重新搞数据"正是之前测试说不清道不明的原因。
 
-## 五条铁律（都是踩坑踩出来的）
+## 六条铁律（都是踩坑踩出来的）
 
 ### 1. 限速只看设备侧，不看程序自报
 
@@ -60,7 +60,18 @@ powershell -ExecutionPolicy Bypass -File tests\lab\run-acceptance.ps1   # 真机
 结论：用 `tests/lab/devsampler`（自己维护常驻 query、读 `Raw.FirstValue` 累积值差分）。
 它已用 `dd conv=fsync` 标定过：900MB/196MB/s 时序列为 `65 191 202 201 202 39`，对得上。
 
-### 2. 涉及缓存必须做对照组
+### 2. 应用侧与设备侧必须是同一个口径
+
+`--io` 的目标是「读写合计」。两边都要按读写合计采：应用侧
+`ReadTransferCount + WriteTransferCount`，设备侧 `Disk Read Bytes/sec` + `Disk Write Bytes/sec`。
+
+只采写的那一版，报告里并排出现「应用侧 41.7、设备侧 21.9」，看着像限速失效，其实是两个口径。
+跨盘拷贝时盘符要把两边都写上（`--io 40 d: e:`），验收也采 `D,E both`。
+
+**但应用侧的「读写合计」含命中缓存的读**，那些字节没上盘。所以点了盘符就以设备侧为准，
+没点名才退回应用侧（没点名时设备侧是整盘口径，会把别人的 IO 算进来）。
+
+### 3. 涉及缓存必须做对照组
 
 同一固件跑「有限速 / 无限速」两组，还要跑「`--no-io-app` 只剩内核层」一组——
 否则根本分不清"限住了"和"这负载本来就慢"。
@@ -75,7 +86,7 @@ powershell -ExecutionPolicy Bypass -File tests\lab\run-acceptance.ps1   # 真机
 
 `--no-io-app` 那行是最有价值的一组：它证明"只靠内核层"等于没限速。
 
-### 3. 起跑冲刺来自存量脏页，不是程序产出
+### 4. 起跑冲刺来自存量脏页，不是程序产出
 
 `--io 40` 的典型序列：`75 195.9 197.9 197.9 5.3 0 0 0 99.9 10 0 ...`，均值 40.6。
 前 4 秒打满是因为**开跑时系统里已经攒着 640MB 脏页**（`flush-poll` 实测
@@ -83,7 +94,7 @@ powershell -ExecutionPolicy Bypass -File tests\lab\run-acceptance.ps1   # 真机
 
 **所以验收判据要分开看：均值看限速是否生效，前 4 秒的峰值单独标注为已知限制。**
 
-### 4. 主动刷盘有个机制天花板（调参解决不了）
+### 5. 主动刷盘有个机制天花板（调参解决不了）
 
 `FlushFileBuffers(卷句柄)` 刷的是**整卷所有进程的脏页**，而 `\Memory\Modified Page List Bytes`
 读的是**系统全局**脏页。两个口径不一致，于是：
@@ -96,7 +107,7 @@ powershell -ExecutionPolicy Bypass -File tests\lab\run-acceptance.ps1   # 真机
 不能保证"任何一秒都不超目标"。别在这上面继续调参——要压单秒峰值只能换机制
 （比如按进程定位脏页、或用 `--iops` 在设备层直接限事务率）。
 
-### 5. 缓存会把你的控制律废掉
+### 6. 缓存会把你的控制律废掉
 
 - **Job 的 `JOBOBJECT_EXTENDED_LIMIT_INFORMATION.IoInfo` 查询恒为 0**（实测）。要字节数只能对
   Job 内每个进程 `GetProcessIoCounters` 求和；进程退出时把最后读数并入 `retired`，否则总量回退、
@@ -134,10 +145,17 @@ powershell -ExecutionPolicy Bypass -File tests\lab\run-acceptance.ps1   # 真机
 ## 已知限制（写进文档，别当 bug 修）
 
 - **起跑第 1 秒仍会冲一下**（~180MB/s）：第一批写已经进缓存，拦不住；第 2 秒起稳住。
+  现在启动时会读一次脏页，超过 256MB 就明说一句，免得被当成"没限住"。
 - **非管理员**只能压产出，没有主动刷盘层 → 磁盘会隔几秒冲一次缓存突发，平均值仍受限。
+- **无缓冲/大块写路径只能到目标的一半左右**：`robocopy /J`、7z 解压这类，进程被挂起时
+  已经交给内核的那批写不会停，冻结占空比已经 97% 也没用。实测 `--io 40` → 21 / 17.6。
+  验收判据按这个能力设（下界 16/14），别再往上抬。
+- **`--iops` 实测约为目标的 60%~65%**（目标 150 → 94~102），是冻结粒度开销，不是没限住。
 - 应用层靠挂起实现：常驻服务/交互程序用 `--no-io-app` 或 `--io-prio verylow`。
 - macOS 只做了 CPU/内存子集，且**未实测**；文档里必须保留这个标注。
 - `--iops` 与 `--io` 共用同一个 `freezer`；两个独立实例会互相 `NtResumeProcess` 解掉对方的冻结。
+- **`--io` 的"写入"必然是合计的一半**：跨盘拷贝产生 6GB 读 + 6GB 写 = 12GB IO，
+  目标 40 就是 300 秒。拿 E 盘写入量除以墙钟去比目标，永远只得到一半。
 
 ## 提交规范
 
