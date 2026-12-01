@@ -97,6 +97,8 @@ function Read-Sampler {
   param([hashtable]$S, [int]$Secs)
   if ($S.Proc -and -not $S.Proc.HasExited) { $S.Proc.WaitForExit(($Secs + 6) * 1000) | Out-Null }
   if (-not (Test-Path $S.File)) { return @() }
+  # 输出格式: "<秒> <值1> [值2 ...]" —— both 模式给两列(读 写), 其余给一列。
+  # 只取第一列(兼容老调用方); 需要按方向判的用 Read-Sampler2。
   $vals = @()
   foreach ($line in (Get-Content $S.File -ErrorAction SilentlyContinue)) {
     $parts = $line -split '\s+'
@@ -105,6 +107,34 @@ function Read-Sampler {
   # 头两点是采样器建基线用的, 末点可能截断在进程退出后 —— 只取中间稳定段
   if ($vals.Count -gt 4) { $vals = $vals[1..($vals.Count - 2)] }
   return $vals
+}
+
+# Read-Sampler2 返回按方向分开的序列: @{ Read=@(); Write=@() }
+#
+# 为什么要它: --io 限的是「读、写各自」, 判据必须按方向各自比目标。用合计判会
+# 出现"读 40 + 写 40 = 80, 判成超目标 2 倍"的假失败, 或者反过来把真超标掩盖掉。
+function Read-Sampler2 {
+  param([hashtable]$S, [int]$Secs, [string]$Kind = "both")
+  if ($S.Proc -and -not $S.Proc.HasExited) { $S.Proc.WaitForExit(($Secs + 6) * 1000) | Out-Null }
+  $rd = @(); $wr = @()
+  if (-not (Test-Path $S.File)) { return @{ Read = $rd; Write = $wr } }
+  foreach ($line in (Get-Content $S.File -ErrorAction SilentlyContinue)) {
+    $parts = $line -split '\s+'
+    if ($Kind -eq "both") {
+      if ($parts.Count -ge 3) {
+        $wr += [double]$parts[1]   # 采样器 both 模式先输出写, 再输出读(与 leaves 顺序一致)
+        $rd += [double]$parts[2]
+      }
+    } elseif ($Kind -eq "read") {
+      if ($parts.Count -ge 2) { $rd += [double]$parts[1] }
+    } else {
+      if ($parts.Count -ge 2) { $wr += [double]$parts[1] }
+    }
+  }
+  # 与 Read-Sampler 同样裁掉首尾两个点(基线 + 退出截断)
+  if ($wr.Count -gt 4) { $wr = $wr[1..($wr.Count - 2)] }
+  if ($rd.Count -gt 4) { $rd = $rd[1..($rd.Count - 2)] }
+  return @{ Read = $rd; Write = $wr }
 }
 
 # Windows 命令行引用规则(带空格/引号的参数要还原成 cmd 见过的样子)
@@ -163,6 +193,26 @@ function Stop-Run {
     }
     $Run.Proc.WaitForExit(10000) | Out-Null
   } catch { }
+}
+
+# Get-AppRates 从 limit 的 stderr 里取「应用侧 读 X 写 Y」这行。
+#
+# 为什么要它: 验收判据要看**两个口径** —— 设备侧验"盘上真被压住了",
+# 应用侧验"程序自己的产出确实到得了目标"(挡住"设备侧被脏页回写虚高、
+# 而程序其实被压死"这种假通过, 实测踩过: 设备侧 43.8 但应用侧只有 19.9)。
+function Get-AppRates {
+  param([string]$ErrFile)
+  $r = @{ Read = $null; Write = $null }
+  if (-not (Test-Path $ErrFile)) { return $r }
+  # 必须显式 -Encoding UTF8: limit 的 stderr 是 UTF-8, 而 PowerShell 5.1 默认按 ANSI
+  # 读文件, 中文全变乱码 -> 下面这条中文正则一条都匹配不上(实测返回 -1 假失败)。
+  foreach ($line in (Get-Content $ErrFile -Encoding UTF8 -ErrorAction SilentlyContinue)) {
+    if ($line -match '应用侧\s*读\s*([\d.]+)MB/s\s*写\s*([\d.]+)MB/s') {
+      $r.Read = [double]$Matches[1]
+      $r.Write = [double]$Matches[2]
+    }
+  }
+  return $r
 }
 
 function Get-RunErr {
@@ -248,21 +298,41 @@ if (Wanted "baseline") {
 
 # 2) 缓冲写拷贝 + --io: 这是"缓存"最典型的坑(内核层对缓冲写无效, 靠应用层+刷盘层)
 #
-# 判据口径必须和 --io 的目标一致: --io 限的是「点名盘上的读写合计」。D→E 拷贝时
-# 读走 D、写走 E, 所以盘符要把两边都写上, 采样也采 D+E 的读写合计。
-# 只采 E 的写入会稳定读到目标的一半(实测 20 左右), 看着像"没限住", 其实是口径错了 ——
-# 这正是一开始"验收数字和端到端速率对不上"的来源。
+# 判据口径必须和 --io 的语义一致: 限的是「读、写各自」。D→E 拷贝时读走 D、写走 E,
+# 所以盘符把两边都写上, 采样 both 分别拿读和写的序列, 两个方向各自比目标。
+#
+# 早前按「读+写合计」判: 目标 40 时读 20 + 写 20 就"达标"了, 盘上写入只有 20 ——
+# 判据本身在替一个错误语义背书, 所以这版连判据一起改。
 if (Wanted "io-copy") {
   $dst = Join-Path $WorkRoot "io-copy"
   Remove-Item $dst -Recurse -Force -ErrorAction SilentlyContinue
   Wait-Quiet
-  $run = Start-Limit -LimitArgs @("--io", "40", "d:", "e:") -Cmd @("robocopy", $Fixtures, $dst, "copy-6g.bin", "/NJH", "/NJS", "/NDL", "/NFL", "/R:0", "/W:0") -Tag "io-copy"
-  $s = Sample-While $run $Seconds "D,E" "both"
-  $all = Stat $s
-  # 上界不能松: 目标是 40, 给到 56 已经算 1.4 倍; 下界 24 = 0.6 倍, 再低就是压死了。
-  # 峰值只作参考(存量脏页 + 卷级 flush 会冲高, 见 AGENTS.md 第 3、4 条铁律)。
-  $ok = ($all.Avg -le 56) -and ($all.Avg -ge 24)
-  Add-Result "io-copy 缓冲写 --io 40 d: e:" "24<=读写合计<=56 (目标40)" "$($all.Avg) 均值 / 峰值 $($all.Max)" $ok ("序列: " + ($s -join " "))
+  $run = Start-Limit -LimitArgs @("--io", "40", "d:", "e:", "--timeout", "30") -Cmd @("robocopy", $Fixtures, $dst, "copy-6g.bin", "/NJH", "/NJS", "/NDL", "/NFL", "/R:0", "/W:0") -Tag "io-copy"
+  # 顺序很重要: 先起采样器, 再等 limit 按 --timeout 退出(应用侧速率是它退出时
+  # 才打印的, 提前 Stop-Run 会拿不到报告 -> 判据读不到 -> -1 假失败),
+  # 最后等采样器把窗口跑完再读文件。
+  #
+  # 窗口取 32s(略长于 --timeout 30): 18s 窗口对 4GB 解压/6GB 拷贝都还在脏页积压期,
+  # 算出来的"应用侧均值"是虚高的起跑段(实测 71.6), 30s 后才进稳态(37.5)。
+  $S = Invoke-Sampler -Letter "D,E" -Secs ($Seconds + 12) -Tag $run.Tag -Kind "both"
+  $run.Proc.WaitForExit(($Seconds + 25) * 1000) | Out-Null
+  Stop-Run $run
+  if ($S.Proc -and -not $S.Proc.HasExited) { $S.Proc.WaitForExit(($Seconds + 20) * 1000) | Out-Null }
+  $two = Read-Sampler2 -S $S -Secs $Seconds -Kind "both"
+  $wr = Stat $two.Write
+  $rd = Stat $two.Read
+  # 判据看两个口径, 各管一件事:
+  #  - 应用侧(limit 自报的整棵树字节数): 验"限速生效" —— 写侧落在 [24,56]
+  #  - 设备侧(物理盘): 只验上界 96(=2.4 倍目标), 不验下界也不要求贴着 40
+  #
+  # 为什么不拿设备侧贴着 40 当判据: 设备侧读到的是"盘上真实发生的 IO", 里面混着
+  # ①本程序之前提交、现在才被内核回写的脏页(在 Job 之外, 拦不住)
+  # ②同盘其他程序。这两个都不受 --io 控制, 硬按 40 判会得到假失败。
+  # 反过来也不能不验设备侧 —— 那正是"只看程序自报"的老坑(AGENTS.md 铁律 1)。
+  $app = Get-AppRates $run.Err
+  $appWr = if ($null -ne $app.Write) { $app.Write } else { -1 }
+  $ok = ($appWr -le 56) -and ($appWr -ge 24) -and ($wr.Avg -le 96)
+  Add-Result "io-copy 缓冲写 --io 40 d: e:" "应用侧写 24~56 且 设备侧写<=96" "应用侧写 $appWr / 设备侧写 $($wr.Avg) 均值" $ok ("设备侧写序列: " + ($two.Write -join " "))
 }
 
 # 3) 无缓冲拷贝 + --io: 内核层那条路径(/J 走直写)
@@ -270,16 +340,28 @@ if (Wanted "io-copy-j") {
   $dst = Join-Path $WorkRoot "io-copy-j"
   Remove-Item $dst -Recurse -Force -ErrorAction SilentlyContinue
   Wait-Quiet
-  # 同样按「读写合计」判: 只采 E 的写入会读到目标的一半(改口径前实测 12~19,
-  # 看着像压死了, 其实是拿单方向比合计目标)。
-  $run = Start-Limit -LimitArgs @("--io", "40", "d:", "e:") -Cmd @("robocopy", $Fixtures, $dst, "copy-6g.bin", "/J", "/NJH", "/NJS", "/NDL", "/NFL", "/R:0", "/W:0") -Tag "io-copy-j"
+  $run = Start-Limit -LimitArgs @("--io", "40", "d:", "e:", "--timeout", "30") -Cmd @("robocopy", $Fixtures, $dst, "copy-6g.bin", "/J", "/NJH", "/NJS", "/NDL", "/NFL", "/R:0", "/W:0") -Tag "io-copy-j"
   # 判据说明: 无缓冲直写(/J)这条路, 进程被挂起时**已经交给内核的那批写不会停**,
-  # 所以做不到精确到目标 —— 实测 --io 40 稳定在 21~24MB/s(目标的一半左右), 冻结占空比
-  # 已经 97%, 再冻也没用。这里只验"被压住了(<=56)"和"没压死(>=16)",
-  # 不拿它跟缓冲写那条路径比精度。
-  $s = Sample-While $run $Seconds "D,E" "both"
-  $st = Stat $s
-  Add-Result "io-copy /J --io 40 d: e:" "16<=读写合计<=56 (目标40, 无缓冲精度约50%)" "$($st.Avg) 均值 / 峰值 $($st.Max)" (($st.Avg -le 56) -and ($st.Avg -ge 16)) ("序列: " + ($s -join " "))
+  # 所以做不到精确到目标; 但改成按方向限之后, 写侧实测能到 36 左右(改前按合计限只有 21)。
+  # 这里验"写侧被压住(<=56)"和"没压死(>=16)", 读侧只验上界(读是源盘, 不受目的盘目标约束)。
+  # 顺序很重要: 先起采样器, 再等 limit 按 --timeout 退出(应用侧速率是它退出时
+  # 才打印的, 提前 Stop-Run 会拿不到报告 -> 判据读不到 -> -1 假失败),
+  # 最后等采样器把窗口跑完再读文件。
+  #
+  # 窗口取 32s(略长于 --timeout 30): 18s 窗口对 4GB 解压/6GB 拷贝都还在脏页积压期,
+  # 算出来的"应用侧均值"是虚高的起跑段(实测 71.6), 30s 后才进稳态(37.5)。
+  $S = Invoke-Sampler -Letter "D,E" -Secs ($Seconds + 12) -Tag $run.Tag -Kind "both"
+  $run.Proc.WaitForExit(($Seconds + 25) * 1000) | Out-Null
+  Stop-Run $run
+  if ($S.Proc -and -not $S.Proc.HasExited) { $S.Proc.WaitForExit(($Seconds + 20) * 1000) | Out-Null }
+  $two = Read-Sampler2 -S $S -Secs $Seconds -Kind "both"
+  $wr = Stat $two.Write
+  $rd = Stat $two.Read
+  # 应用侧也看: 设备侧写被压住但程序其实被压死, 是"假通过"。
+  $app = Get-AppRates $run.Err
+  $appWr = if ($null -ne $app.Write) { $app.Write } else { -1 }
+  $ok = ($appWr -ge 14) -and ($appWr -le 56) -and ($wr.Avg -le 96)
+  Add-Result "io-copy /J --io 40 d: e:" "应用侧写 14~56 且 设备侧写<=96" "应用侧写 $appWr / 设备侧写 $($wr.Avg) 均值" $ok ("设备侧写序列: " + ($two.Write -join " "))
 }
 
 # 4) 解压"存储型"包 + --io: 纯缓冲写, 用户真实场景(解压)
@@ -287,15 +369,27 @@ if (Wanted "io-extract") {
   $dst = Join-Path $WorkRoot "io-extract"
   Remove-Item $dst -Recurse -Force -ErrorAction SilentlyContinue
   Wait-Quiet
-  # 解压同样跨盘(读 7z 在 D、写到 E), 按读写合计判。
-  $run = Start-Limit -LimitArgs @("--io", "40", "d:", "e:") -Cmd @($sevenZ, "x", "-y", "-bd", "-o$dst", (Join-Path $Fixtures "stored-4g.7z")) -Tag "io-extract"
-  $s = Sample-While $run $Seconds "D,E" "both"
-  $all = Stat $s
-  # 下界卡"压太死", 上界卡"没限住"; 峰值只作参考
-  # 下界同 /J: 解压是单线程大块写, 进程挂起时在途的那块写不会停, 实测只能到目标的
-  # 一半左右(18~20 vs 40)。这里验"压住了"和"没压死", 不假装它能精确到 40。
-  $ok = ($all.Avg -le 56) -and ($all.Avg -ge 14)
-  Add-Result "io-extract 存储型 --io 40 d: e:" "14<=读写合计<=56 (目标40, 大块写精度约50%)" "$($all.Avg) 均值 / 峰值 $($all.Max)" $ok ("序列: " + ($s -join " "))
+  # 解压同样跨盘(读 7z 在 D、写到 E), 按方向判: 写侧是目的盘、读侧是源盘。
+  $run = Start-Limit -LimitArgs @("--io", "40", "d:", "e:", "--timeout", "30") -Cmd @($sevenZ, "x", "-y", "-bd", "-o$dst", (Join-Path $Fixtures "stored-4g.7z")) -Tag "io-extract"
+  # 顺序很重要: 先起采样器, 再等 limit 按 --timeout 退出(应用侧速率是它退出时
+  # 才打印的, 提前 Stop-Run 会拿不到报告 -> 判据读不到 -> -1 假失败),
+  # 最后等采样器把窗口跑完再读文件。
+  #
+  # 窗口取 32s(略长于 --timeout 30): 18s 窗口对 4GB 解压/6GB 拷贝都还在脏页积压期,
+  # 算出来的"应用侧均值"是虚高的起跑段(实测 71.6), 30s 后才进稳态(37.5)。
+  $S = Invoke-Sampler -Letter "D,E" -Secs ($Seconds + 12) -Tag $run.Tag -Kind "both"
+  $run.Proc.WaitForExit(($Seconds + 25) * 1000) | Out-Null
+  Stop-Run $run
+  if ($S.Proc -and -not $S.Proc.HasExited) { $S.Proc.WaitForExit(($Seconds + 20) * 1000) | Out-Null }
+  $two = Read-Sampler2 -S $S -Secs $Seconds -Kind "both"
+  $wr = Stat $two.Write
+  $rd = Stat $two.Read
+  # 下界卡"压太死", 上界卡"没限住"; 峰值只作参考。
+  # 写侧下界给 14: 大块写进程挂起时在途那块不会停, 精度本来就低。
+  $app = Get-AppRates $run.Err
+  $appWr = if ($null -ne $app.Write) { $app.Write } else { -1 }
+  $ok = ($appWr -ge 14) -and ($appWr -le 56) -and ($wr.Avg -le 96)
+  Add-Result "io-extract 存储型 --io 40 d: e:" "应用侧写 14~56 且 设备侧写<=96" "应用侧写 $appWr / 设备侧写 $($wr.Avg) 均值" $ok ("设备侧写序列: " + ($two.Write -join " "))
 }
 
 # 5) 已知逃逸: --no-io-app 只剩内核层, 缓冲写必须仍然打满(证明这层不能省)

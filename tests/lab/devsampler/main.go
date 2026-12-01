@@ -16,9 +16,9 @@ package main
 //   devsampler.exe D,E 20 series.txt both
 // 每行一个采样点: "<秒序号> <速率>"，同时打印到 stdout。
 //
-// 为什么要支持多个盘符 + both: `--io` 的目标是「读写合计」, 而 D→E 拷贝时读走 D、
-// 写走 E。只量 E 的写入只能拿到目标的一半, 看着像没限住; 必须按 limit 的目标口径
-// (点名盘上的读+写合计)去量, 判据才对得上。
+// 为什么要支持多个盘符 + both: `--io` 限的是「读、写各自」, 而 D→E 拷贝时读走 D、
+// 写走 E。所以 both 模式**分别**输出读和写的速率, 判据要按方向各自比目标 ——
+// 把两个方向加起来比, 等于在验一个 limit 并不承诺的「合计」口径。
 
 import (
 	"fmt"
@@ -259,7 +259,8 @@ func main() {
 		procPdhCollect.Call(q)
 		now := time.Now()
 		dt := now.Sub(prevT).Seconds()
-		var delta uint64
+		// 逐计数器求差, 不要先加总: both 模式要分别输出读和写两个方向的速率。
+		rates := make([]float64, len(counters))
 		okAll := true
 		for j, c := range counters {
 			cur, ok := sumInstances(c, inst)
@@ -268,16 +269,26 @@ func main() {
 				continue
 			}
 			if cur >= prev[j] {
-				delta += cur - prev[j]
+				rates[j] = float64(cur-prev[j]) / dt / unit
 			}
 			prev[j] = cur
 		}
 		prevT = now
-		rate := 0.0
-		if okAll && dt > 0.01 {
-			rate = float64(delta) / dt / unit
+		var line string
+		if !okAll || dt <= 0.01 {
+			// 读不到就照旧输出 0, 别静默跳过(否则序列长度对不上秒数)
+			zeros := make([]string, len(rates))
+			for j := range zeros {
+				zeros[j] = "0.0"
+			}
+			line = fmt.Sprintf("%d %s", i, strings.Join(zeros, " "))
+		} else {
+			parts := make([]string, len(rates))
+			for j, r := range rates {
+				parts[j] = fmt.Sprintf("%.1f", r)
+			}
+			line = fmt.Sprintf("%d %s", i, strings.Join(parts, " "))
 		}
-		line := fmt.Sprintf("%d %.1f", i, rate)
 		fmt.Println(line)
 		if f != nil {
 			fmt.Fprintln(f, line)
